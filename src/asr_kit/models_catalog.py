@@ -406,7 +406,7 @@ def list_models(
     return [row for row in rows if not installed_only or row["installed"]]
 
 
-def _local_spec(name: str, paths: HomePaths, config: Mapping[str, Any] | None) -> ModelSpec:
+def resolve_local_spec(name: str, paths: HomePaths, config: Mapping[str, Any] | None) -> ModelSpec:
     spec = resolve_model_spec(name, config=config)
     # A bare, uncatalogued ID can have been discovered in either cache.
     if name == spec.repo_id == spec.alias and not cached_repo_dir(name, spec.source, paths):
@@ -420,7 +420,7 @@ def get_model_info(
     name: str, *, paths: HomePaths | None = None, config: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     paths = paths or HomePaths()
-    return _model_info(_local_spec(name, paths, config), paths)
+    return _model_info(resolve_local_spec(name, paths, config), paths)
 
 
 def _shared_blob(link: Path, blobs: Path) -> Path | None:
@@ -472,26 +472,67 @@ def _prune_blobs(blobs: Path, candidates: set[Path]) -> tuple[int, int]:
     return pruned, reclaimed
 
 
+def _unused_auxiliaries(
+    spec: ModelSpec, caches: list[Path], paths: HomePaths, config: Mapping[str, Any] | None
+) -> dict[Path, str]:
+    """Plan auxiliary removals by hub, including dependencies of cached custom models."""
+    requested = [
+        (source.source, repo) for source in all_model_sources(spec) for repo in source.aux_repos
+    ]
+    if not caches or not requested:
+        return {}
+
+    others = list(BUILTIN_MODELS)
+    for alias in (config or {}).get("model_aliases", {}):
+        with suppress(ConfigError):
+            others.append(resolve_model_spec(alias, config=config))
+    still_needed: set[tuple[str, str]] = set()
+    for other in others:
+        if other == spec:
+            continue
+        for source in all_model_sources(other):
+            cached = cached_repo_dir(source.repo_id, source.source, paths)
+            # An alias for a primary being removed is not a separate installation.
+            if cached is not None and cached not in caches:
+                still_needed.update(
+                    (source.source, os.path.normcase(repo))
+                    for repo in (source.repo_id, *source.aux_repos)
+                )
+
+    return {
+        checked_subdir(paths.models_dir, path): repo
+        for hub, repo in requested
+        if (hub, os.path.normcase(repo)) not in still_needed
+        for path in _repo_paths(repo, hub, paths)
+        if path not in caches and path.is_dir()
+    }
+
+
 def remove_model(
-    name: str, *, paths: HomePaths | None = None, config: Mapping[str, Any] | None = None
+    name: str | ModelSpec,
+    *,
+    paths: HomePaths | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate all primary cache paths before removing any. Keep shared auxiliaries."""
+    """Validate every primary and unused auxiliary before removing any directory."""
     paths = paths or HomePaths()
-    spec = _local_spec(name, paths, config)
+    spec = name if isinstance(name, ModelSpec) else resolve_local_spec(name, paths, config)
     caches = [
         checked_subdir(paths.models_dir, path)
         for source in all_model_sources(spec)
         for path in _repo_paths(source.repo_id, source.source, paths)
         if path.is_dir()
     ]
+    auxiliary = _unused_auxiliaries(spec, caches, paths, config)
+    removals = [*caches, *auxiliary]
     hub = paths.models_dir / "huggingface" / "hub"
     blobs = None
-    if any(cache.parent == hub for cache in caches) and (hub / "blobs").is_dir():
+    if any(cache.parent == hub for cache in removals) and (hub / "blobs").is_dir():
         blobs = checked_subdir(paths.models_dir, hub / "blobs").resolve()
     candidates: set[Path] = set()
     reclaimed = pruned = 0
     links: Counter[tuple[int, int]] = Counter()
-    for cache in caches:
+    for cache in removals:
         for entry, info in tree_files(cache):
             if not is_link(info):
                 # Only the last hard link to a regular file reclaims its bytes.
@@ -503,7 +544,7 @@ def remove_model(
                 with suppress(OSError, RuntimeError, ConfigError):
                     if target := _shared_blob(entry, blobs):
                         candidates.add(target)
-    for cache in caches:
+    for cache in removals:
         shutil.rmtree(checked_subdir(paths.models_dir, cache))
     if candidates and blobs is not None and blobs.is_dir():
         pruned, blob_bytes = _prune_blobs(blobs, candidates)
@@ -514,6 +555,7 @@ def remove_model(
         "removed": bool(caches),
         "cache_path": str(caches[0]) if caches else None,
         "cache_paths": [str(cache) for cache in caches],
+        "removed_aux": list(dict.fromkeys(auxiliary.values())),
         "pruned_blobs": pruned,
         "reclaimed_bytes": reclaimed,
     }
@@ -535,7 +577,9 @@ with open(sys.argv[2], "w", encoding="utf-8") as report:
 """
 
 
-def _download_candidate(python: Path, candidate: DownloadCandidate, paths: HomePaths) -> list[str]:
+def _download_candidate(
+    python: Path, candidate: DownloadCandidate, paths: HomePaths, *, stream: bool = False
+) -> list[str]:
     """Use a fresh process and report for each hub, including its auxiliary models."""
     env = model_cache_env(paths, mirror=candidate.endpoint or "modelscope")
     if candidate.label == "hf-mirror":
@@ -554,6 +598,7 @@ def _download_candidate(python: Path, candidate: DownloadCandidate, paths: HomeP
             [str(python), "-c", _DOWNLOAD, candidate.source, str(report), *repos],
             env=env,
             timeout_sec=3600,
+            stream_stderr=stream,
         )
         if result.returncode:
             raise TransientError(
@@ -586,6 +631,7 @@ def pull_model(
     config: Mapping[str, Any] | None = None,
     engine: str | None = None,
     logger: StderrLogger | None = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     paths = paths or HomePaths()
     spec = resolve_model_spec(name, engine=engine, config=config)
@@ -609,7 +655,7 @@ def pull_model(
         }
         attempts.append(attempt)
         try:
-            downloaded = _download_candidate(runtime.python_path, candidate, paths)
+            downloaded = _download_candidate(runtime.python_path, candidate, paths, stream=stream)
         except TransientError as exc:
             stderr = exc.details.get("stderr", "")
             reason = extract_error_summary(stderr)

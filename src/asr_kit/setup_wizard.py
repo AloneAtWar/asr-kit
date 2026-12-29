@@ -63,7 +63,11 @@ def _backend_selection(
 
 def _mirror(current: str) -> str:
     print("\nStep 2/4 — Model Download Mirror")
-    print("  1) default   2) hf-mirror   3) custom URL   4) huggingface (hf)   5) modelscope")
+    print("  1) default           Auto-failover (ModelScope → Hugging Face → hf-mirror)")
+    print("  2) hf-mirror         Prefer hf-mirror.com (fast in China)")
+    print("  3) custom URL        Private HTTP/HTTPS Hugging Face mirror")
+    print("  4) huggingface (hf)  Prefer huggingface.co directly")
+    print("  5) modelscope        Prefer ModelScope first")
     print(f"  Enter keeps {scrub(current)}.")
     choices = {"1": "default", "2": "hf-mirror", "4": "huggingface", "5": "modelscope"}
     choice = _choices("Preferred source", [*choices, "3", "keep", *MODEL_MIRRORS], "keep")

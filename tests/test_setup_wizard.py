@@ -50,6 +50,15 @@ def test_four_steps_default_enter(invoke, wizard, cuda):
     output = invoke("setup").out
     for step in range(1, 5):
         assert f"Step {step}/4" in output
+    for description in (
+        "1) default           Auto-failover (ModelScope → Hugging Face → hf-mirror)",
+        "2) hf-mirror         Prefer hf-mirror.com (fast in China)",
+        "3) custom URL        Private HTTP/HTTPS Hugging Face mirror",
+        "4) huggingface (hf)  Prefer huggingface.co directly",
+        "5) modelscope        Prefer ModelScope first",
+        "Enter keeps default.",
+    ):
+        assert description in output
     assert ("RTX 4060" if cuda else "CPU only") in output
     assert "Setup complete" in output and "Uncached" in output
     assert "Download selected default models now? [y/N]" in wizard.prompt.call_args.args[0]

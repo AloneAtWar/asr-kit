@@ -50,6 +50,7 @@ class TranscribeOptions:
     min_speakers: int | None = None
     max_speakers: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    stream: bool = False
 
     def __post_init__(self) -> None:
         if self.device not in ("cpu", "auto", "cuda"):
@@ -104,7 +105,7 @@ class LocalEngine(ASREngine):
         return resolve_backend_runtime(self.name, paths=self.paths) is not None
 
     def ensure_model_source(
-        self, spec: ModelSpec, mirror: str
+        self, spec: ModelSpec, mirror: str, *, stream: bool = False
     ) -> tuple[str, str, tuple[str, ...], str | None]:
         cached = resolve_cached_source(spec, self.paths)
         if cached and cached[2]:
@@ -118,6 +119,7 @@ class LocalEngine(ASREngine):
             config=self.config,
             engine=self.name,
             logger=self.logger,
+            stream=stream,
         )
         source = next(
             item
@@ -135,7 +137,9 @@ class LocalEngine(ASREngine):
             model = self.default_model
         spec = resolve_model_spec(model, engine=self.name, config=self.config)
         env = model_cache_env(self.paths, mirror=options.mirror)
-        source, repo_id, aux_repos, endpoint = self.ensure_model_source(spec, options.mirror)
+        source, repo_id, aux_repos, endpoint = self.ensure_model_source(
+            spec, options.mirror, stream=options.stream
+        )
         if endpoint:
             env["HF_ENDPOINT"] = endpoint
         # Downloads are complete before the GPU lock. Skip SDK metadata requests in the worker.
@@ -202,6 +206,10 @@ class LocalEngine(ASREngine):
             else nullcontext()
         )
         with lock:
+            if not detect and self.logger:
+                self.logger.info(
+                    f"Transcribing {path.name} with {self.name} ({spec.alias}) on {device}"
+                )
             reply = run_worker(runtime.python_path, self.worker_module, request, env=env)
         if not detect:
             if not reply.get("audio_duration_sec"):

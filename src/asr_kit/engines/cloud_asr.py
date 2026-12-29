@@ -106,6 +106,8 @@ class CloudASREngine(ASREngine):
         req = Request(url, data=body, headers={"Content-Type": content_type}, method="POST")
         req.add_unredirected_header("Authorization", f"Bearer {key}")
         policy = RetryPolicy(**self.config.get("retry", {}))
+        if self.logger:
+            self.logger.info(f"Transcribing {media_path.name} with {self.name} ({model})")
         result = run_with_retry(lambda: _send(req, settings.get("timeout_sec", 300)), policy=policy)
         try:
             detected = result.get("language")

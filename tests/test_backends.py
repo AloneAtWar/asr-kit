@@ -88,6 +88,18 @@ def test_uv_install_and_metadata(paths, installer, monkeypatch, cuda):
     assert summary["installed"] and summary["python_path"] == str(py)
     assert not list(env.glob("*.tmp"))
     logger.info.assert_called_once()
+    assert all(not call.kwargs["stream_stderr"] for call in installer.call_args_list)
+
+
+@pytest.mark.parametrize("uv", [True, False])
+def test_repair_streams_all_long_steps_but_not_import_check(paths, installer, monkeypatch, uv):
+    if not uv:
+        monkeypatch.setattr(manager.shutil, "which", lambda _: None)
+    manager.repair_backend("funasr", paths=paths, stream=True)
+    *long_steps, verify = installer.call_args_list
+    assert len(long_steps) == (3 if uv else 4)
+    assert all(call.kwargs["stream_stderr"] for call in long_steps)
+    assert verify.args[0][-1] == "import funasr" and not verify.kwargs["stream_stderr"]
 
 
 @pytest.mark.parametrize("uv", [True, False])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .errors import ASRKitError
@@ -92,7 +93,32 @@ def _aux(row: Row) -> str:
     return "ready" if row["aux_installed"] else "missing"
 
 
-def models(rows: list[dict[str, Any]], config: Row, *, installed: bool, available: bool) -> str:
+def model_removed(data: Row) -> str:
+    if not data["removed"]:
+        return f"Model {data['alias']} is not installed."
+    details = [f"reclaimed {format_bytes(data['reclaimed_bytes'])}"]
+    if count := data.get("pruned_blobs"):
+        details.append(f"pruned {count} shared blob{'s' if count != 1 else ''}")
+    if auxiliary := data.get("removed_aux"):
+        details.append(f"removed unused aux {_joined(auxiliary)}")
+    return f"Removed {data['alias']} ({' · '.join(details)})"
+
+
+def _installed_size(row: Row) -> str:
+    size = format_bytes(row["size_bytes"])
+    if row.get("aux_size_bytes", 0) > 0:
+        size += f" (+{format_bytes(row['aux_size_bytes'])} aux)"
+    return size
+
+
+def models(
+    rows: list[dict[str, Any]],
+    config: Row,
+    *,
+    installed: bool,
+    available: bool,
+    models_dir: Path | None = None,
+) -> str:
     tags = model_routes(config)
 
     def routes(row: Row) -> str:
@@ -101,7 +127,7 @@ def models(rows: list[dict[str, Any]], config: Row, *, installed: bool, availabl
     sections = []
     if not available:
         cached = [
-            (r["alias"], r["engine"], format_bytes(r["size_bytes"]), routes(r), _aux(r))
+            (r["alias"], r["engine"], _installed_size(r), routes(r), _aux(r))
             for r in rows
             if r["installed"]
         ]
@@ -135,14 +161,17 @@ def models(rows: list[dict[str, Any]], config: Row, *, installed: bool, availabl
             else "(all models cached)"
         )
         sections.append(f"Available to Download ({len(pending)})\n{body}")
-    sections.append(
+    footer = (
         "Tip: run 'asr-kit models pull <model>' to download, "
         "or 'asr-kit route show' to view/edit routing."
     )
+    if models_dir is not None:
+        footer = f"Model cache  {models_dir}  (set ASR_KIT_HOME to change root)\n{footer}"
+    sections.append(footer)
     return "\n\n".join(sections)
 
 
-def model_info(row: Row, config: Row) -> str:
+def model_info(row: Row, config: Row, *, models_dir: Path | None = None) -> str:
     tags = model_routes(config).get((row["source"], row["repo_id"]), ())
     source = next(
         (alt for alt in row.get("alt_sources", ()) if alt["source"] == row.get("cached_source")),
@@ -151,6 +180,9 @@ def model_info(row: Row, config: Row) -> str:
     auxiliary = "\n".join(f"                 {repo}" for repo in source["aux_repos"])
     if row.get("aux_size_bytes", 0) > 0:
         auxiliary += f"\nAuxiliary size   {format_bytes(row['aux_size_bytes'])}"
+    cache = row["cache_path"] or "-"
+    if not row["installed"] and models_dir is not None:
+        cache = f"- (downloads to {models_dir})"
     return "\n".join(
         [
             f"{row['alias']}  ·  {row['description']}",
@@ -162,12 +194,26 @@ def model_info(row: Row, config: Row) -> str:
             f"Approx. size     {format_mb(row['approx_size_mb'])}",
             f"Min VRAM         {format_mb(row['min_vram_mb'])}",
             f"Installed        {'yes' if row['installed'] else 'no'}",
-            f"Cache path       {row['cache_path'] or '-'}",
+            f"Cache path       {cache}",
             f"Disk size        {format_bytes(row['size_bytes'])}",
             f"Auxiliary repos  {_aux(row)}\n{auxiliary}" if auxiliary else "Auxiliary repos  -",
             f"Routes           {_joined(tags)}",
         ]
     )
+
+
+def backend_installed(data: Row, *, repaired: bool = False) -> str:
+    verb = "Rebuilt" if repaired else "Installed"
+    return (
+        f"{verb} {data['backend']} ({data['accelerator']}, Python {data['python_version']}) "
+        f"at {data['env_dir']}"
+    )
+
+
+def backend_uninstalled(data: Row) -> str:
+    if data["removed"]:
+        return f"Removed {data['backend']} environment ({data['env_dir']})"
+    return f"Backend {data['backend']} is not installed."
 
 
 def backends(rows: Iterable[Row]) -> str:
@@ -235,7 +281,7 @@ def hardware(info: Row) -> str:
     return "NVIDIA CUDA" if gpu["available"] else "CPU only"
 
 
-def update(data: Row) -> str:
+def update(data: Row, *, upgrade_hint: str | None = None) -> str:
     if data.get("executed"):
         state = "Upgrade completed"
     elif data.get("update_available"):
@@ -253,13 +299,17 @@ def update(data: Row) -> str:
     ]
     if data.get("method"):
         lines.append(f"Install method   {data['method']}")
-    if command := data.get("command") or data.get("upgrade_cmd"):
+    command = upgrade_hint or data.get("command") or data.get("upgrade_cmd")
+    if command and (data.get("update_available") or data.get("executed")):
         lines.append(f"Upgrade          {command}")
     return "\n".join(lines)
 
 
 def doctor(data: Row) -> str:
     hw, locks, cache = data["hardware"], data["gpu_locks"], data["models"]
+    models = f"Models  {cache['installed_count']} cached"
+    if aliases := cache.get("installed_aliases"):
+        models += f" ({_joined(aliases)})"
     tools = "\n".join(f"  {name:<8} {path or 'missing'}" for name, path in data["tools"].items())
     active = locks["active_locks"]
     owners = "".join(
@@ -274,10 +324,9 @@ def doctor(data: Row) -> str:
             f"Tools\n{tools}",
             f"GPU Locks  {len(active)} active, {len(locks['stale_locks'])} stale{owners}",
             "Backends\n" + backends(data["backends"]),
-            f"Models  {cache['installed_count']} cached  ·  "
-            f"{format_bytes(cache['total_size_bytes'])}",
+            f"{models}  ·  {format_bytes(cache['total_size_bytes'])}",
             "Routing\n" + routing_summary(data["routing"]),
-            "Update status\n" + update(data["update_status"]),
+            "Update status\n" + update(data["update_status"], upgrade_hint="asr-kit update"),
             "Issues\n" + issues,
         ]
     )

@@ -16,6 +16,7 @@ from asr_kit.config import (
     resolve_home_dir,
     save_user_config,
     set_config_value,
+    unknown_config_key_warning,
 )
 from asr_kit.errors import ConfigError
 
@@ -41,6 +42,42 @@ def test_home_precedence(tmp_path, monkeypatch, platform, base_name):
     assert resolve_home_dir() == tmp_path / base_name / "asr-kit"
     monkeypatch.delenv(base_name)
     assert resolve_home_dir() == Path.home() / ".asr-kit"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "device",
+        "update",
+        "update.enabled",
+        "engines.cloud-asr.base_url",
+        "routing.lid_clip_sec",
+        "model_aliases",
+        "model_aliases.name.repo_id",
+        "engines.funasr.custom.foo",
+        "engines.faster-whisper.batch",
+        "engines.cloud-asr.arbitrary",
+        "routing.by_language.nl",
+        "routing.by_language.es.model",
+        "routing.by_language.fr.engine",
+    ],
+)
+def test_known_and_extensible_config_keys(key):
+    assert unknown_config_key_warning(key) is None
+
+
+def test_unknown_config_keys_with_and_without_suggestions():
+    assert (
+        unknown_config_key_warning("devcie")
+        == "Unknown config key 'devcie' (did you mean 'device'?)"
+    )
+    assert "'routing.by_language.zh.engine'?" in unknown_config_key_warning(
+        "routing.by_language.zh.engien"
+    )
+    assert unknown_config_key_warning("engines.typo.anything")
+    assert unknown_config_key_warning("xyz") == (
+        "Unknown config key 'xyz'. Run 'asr-kit config show' to list supported keys."
+    )
 
 
 def test_paths_and_defaults_do_not_create_files(tmp_path):

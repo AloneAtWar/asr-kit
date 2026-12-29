@@ -181,12 +181,15 @@ class AutoModel:
     for first in (True, False):
         result = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=25)
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert json.loads(result.stdout)["data"]["repo_id"] == "funasr/paraformer-zh"
+        payload = json.loads(result.stdout)
+        assert payload["data"]["repo_id"] == "funasr/paraformer-zh"
+        assert not result.stderr
         assert media.with_suffix(".txt").read_text(encoding="utf-8") == "hello\n"
         if first:
-            assert "504 Gateway Time-out" in result.stderr and "huggingface" in result.stderr
+            (warning,) = payload["warnings"]
+            assert "504 Gateway Time-out" in warning and "huggingface" in warning
         else:
-            assert result.stderr == ""
+            assert not payload["warnings"]
 
 
 @pytest.fixture
@@ -267,6 +270,27 @@ def test_human_notices_only_on_tty(invoke, transcript, media, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("meta", "suffix"),
+    [
+        (
+            {"actual_device": "cuda", "elapsed_sec": 2.345, "rtf": 0.1256},
+            " · cuda · 2.3s (RTF 0.126)",
+        ),
+        ({"actual_device": "cpu", "elapsed_sec": 0, "rtf": 0}, " · cpu · 0.0s (RTF 0.000)"),
+        ({"elapsed_sec": 8.0, "rtf": None}, " · 8.0s"),
+        ({"actual_device": "cloud", "elapsed_sec": "unknown"}, " · cloud"),
+        ({"elapsed_sec": float("nan")}, ""),
+        ({"elapsed_sec": False}, ""),
+    ],
+)
+def test_transcribe_telemetry(invoke, media, transcript, meta, suffix):
+    transcript.return_value.doc.runtime_meta = meta
+    first, path = invoke("transcribe", media, "-f", "txt").out.splitlines()
+    assert first == f"faster-whisper (tiny) · en · 1 segments{suffix}"
+    assert path == str(media.with_suffix(".txt"))
+
+
+@pytest.mark.parametrize(
     "args",
     [["--beam-size", "0"], ["--batch-size", "-1"], ["-f", "bad"], ["--output-stem", "../name"]],
 )
@@ -314,6 +338,38 @@ def test_human_error_shows_cause_and_hint(invoke, monkeypatch):
     assert "hidden" not in json.dumps(payload)
     assert "Traceback" in payload["error"]["details"]["stderr"]
     assert payload["next_action"] == error.suggested_action
+
+
+@pytest.mark.parametrize(("machine", "tty"), [(True, True), (False, False), (False, True)])
+def test_real_download_subprocess_progress_is_terminal_only(
+    home, tmp_path, monkeypatch, capsys, machine, tty
+):
+    (tmp_path / "huggingface_hub.py").write_text(
+        "import os\n"
+        "def snapshot_download(repo):\n"
+        "    os.write(1, b'native stdout')\n"
+        "    os.write(2, b'Loading 50%\\rLoaded token=private\\n')\n"
+        "    return repo\n"
+    )
+    runtime = BackendRuntime("faster-whisper", "direct", Path(sys.executable))
+    monkeypatch.setattr(models_catalog, "resolve_backend_runtime", Mock(return_value=runtime))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    args = ["models", "pull", "tiny"]
+    if machine:
+        args.append("--json")
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    assert "native stdout" not in output.out and "private" not in output.err + output.out
+    if machine:
+        assert len(output.out.splitlines()) == 1 and json.loads(output.out)["ok"]
+    else:
+        assert output.out.startswith("Downloaded tiny via ")
+    if tty and not machine:
+        assert "[INFO] Downloading tiny" in output.err
+        assert "Loading 50%" in output.err and "Loaded token=[redacted]" in output.err
+    else:
+        assert not output.err
 
 
 @pytest.mark.parametrize("success", [False, True])
@@ -387,14 +443,87 @@ def test_config_commands(invoke, home, machine):
     assert not home.config_file.exists()
 
 
+def test_config_typo_warns_without_rejecting_the_setting(invoke):
+    expected = "Unknown config key 'devcie' (did you mean 'device'?)"
+    result = invoke("config", "set", "devcie", "cuda")
+    assert result.err.strip() == f"[WARNING] {expected}"
+    assert load_user_config()["devcie"] == "cuda"
+    result = invoke("config", "set", "devcie", "cpu", "--json")
+    assert result["warnings"] == [expected] and load_user_config()["devcie"] == "cpu"
+    assert not invoke("config", "reset", "devcie", "--json")["warnings"]
+    for key in ("engines.funasr.custom", "model_aliases.my", "routing.by_language.ko.model"):
+        assert not invoke("config", "set", key, "tiny", "--json")["warnings"]
+    assert invoke("config", "set", "routing.by_language.ko.engien", "funasr", "--json")["warnings"]
+    assert invoke("models", "list", "--installed").out
+
+
+@pytest.mark.parametrize(("machine", "tty"), [(True, True), (False, True), (False, False)])
+def test_progress_mode_for_all_long_commands(invoke, transcript, media, monkeypatch, machine, tty):
+    flags = ["--json"] if machine else []
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    stream = tty and not machine
+    monkeypatch.setattr(cli, "resolve_backend_runtime", Mock(return_value=None))
+    monkeypatch.setattr(cli, "probe_hardware", Mock(return_value={"nvidia": {"available": False}}))
+    install = Mock(
+        return_value={
+            "backend": "funasr",
+            "env_dir": "home",
+            "accelerator": "cpu",
+            "python_version": "3.11",
+        }
+    )
+    pull = Mock(
+        return_value={
+            "alias": "tiny",
+            "repo_id": "org/tiny",
+            "source_label": "huggingface",
+            "attempts": [],
+        }
+    )
+    update = Mock(return_value={"method": "pip", "executed": True})
+    monkeypatch.setattr(cli, "install_backend", install)
+    monkeypatch.setattr(cli, "repair_backend", install)
+    monkeypatch.setattr(cli, "pull_model", pull)
+    monkeypatch.setattr(cli, "perform_update", update)
+    invoke("setup", "--yes", "--pull-models", *flags)
+    invoke("models", "pull", "tiny", *flags)
+    invoke("backend", "install", "funasr", *flags)
+    invoke("backend", "repair", "funasr", *flags)
+    invoke("update", "--yes", *flags)
+    invoke("transcribe", media, *flags)
+    assert install.call_count == 4 and pull.call_count == 3
+    for mock in (install, pull, update):
+        assert all(call.kwargs["stream"] is stream for call in mock.call_args_list)
+    assert transcript.call_args.kwargs["options"].stream is stream
+
+
 @pytest.mark.parametrize("machine", [False, True])
 def test_backend_and_model_subcommands(invoke, monkeypatch, machine):
     flags = ["--json"] if machine else []
     for action in ("install", "repair", "uninstall"):
-        mock = Mock(return_value={"backend": "funasr"})
+        mock = Mock(
+            return_value={
+                "backend": "funasr",
+                "env_dir": "local/env",
+                "accelerator": "cuda",
+                "python_version": "3.11",
+                "removed": action == "uninstall",
+            }
+        )
         monkeypatch.setattr(cli, f"{action}_backend", mock)
         args = [] if action == "uninstall" else ["--cuda", "--python", "3.11", "--mirror", "tuna"]
-        invoke("backend", action, "funasr", *args, *flags)
+        output = invoke("backend", action, "funasr", *args, *flags)
+        if machine:
+            assert output["data"] == mock.return_value
+        else:
+            assert (
+                output.out.strip()
+                == {
+                    "install": "Installed funasr (cuda, Python 3.11) at local/env",
+                    "repair": "Rebuilt funasr (cuda, Python 3.11) at local/env",
+                    "uninstall": "Removed funasr environment (local/env)",
+                }[action]
+            )
         assert mock.call_args.args == ("funasr",)
         if args:
             assert mock.call_args.kwargs["accelerator"] == "cuda"
@@ -492,7 +621,7 @@ def test_manual_update_and_explicit_network_opt_out(invoke, monkeypatch):
     run.assert_not_called()
     assert invoke("update", "--yes", "--json")["data"]["executed"]
     assert fetch.call_count == 2
-    run.assert_called_once_with(["mock-upgrade"], timeout_sec=600)
+    run.assert_called_once_with(["mock-upgrade"], timeout_sec=600, stream_stderr=False)
 
 
 UPDATE_ACTION = "Run asr-kit update --yes to apply this upgrade."
@@ -520,7 +649,8 @@ def upgrade(monkeypatch):
 
 
 @pytest.mark.parametrize("answer", ["", "y", " YES "])
-def test_interactive_update_accepts_exact_preview(invoke, upgrade, answer):
+def test_interactive_update_accepts_exact_preview(invoke, upgrade, answer, monkeypatch):
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     upgrade.prompt.side_effect = [answer]
     output = invoke("update").out
     upgrade.prompt.assert_called_once_with("Upgrade now? [Y/n] ")
@@ -530,7 +660,7 @@ def test_interactive_update_accepts_exact_preview(invoke, upgrade, answer):
     upgrade.fetch.assert_called_once()
     upgrade.apply.assert_called_once()
     assert not upgrade.apply.call_args.args[0]["executed"]
-    upgrade.run.assert_called_once_with(upgrade.method["argv"], timeout_sec=600)
+    upgrade.run.assert_called_once_with(upgrade.method["argv"], timeout_sec=600, stream_stderr=True)
 
 
 @pytest.mark.parametrize("answer", ["n", " NO "])

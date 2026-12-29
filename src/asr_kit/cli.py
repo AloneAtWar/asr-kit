@@ -28,6 +28,7 @@ from .config import (
     reset_user_config,
     save_user_config,
     set_config_value,
+    unknown_config_key_warning,
 )
 from .doctor import run_doctor
 from .engines import TranscribeOptions
@@ -35,17 +36,26 @@ from .errors import ASRKitError, ConfigError
 from .formatters import parse_formats, write_outputs
 from .gpu import probe_hardware
 from .logging_utils import StderrLogger, emit_json_envelope, ensure_utf8_stdio, scrub, scrub_fields
-from .models_catalog import get_model_info, list_models, pull_model, remove_model
+from .models_catalog import (
+    all_model_sources,
+    get_model_info,
+    list_models,
+    pull_model,
+    remove_model,
+    resolve_local_spec,
+)
 from .router import transcribe_media
 from .routing_config import (
     fallback_chain,
     fallback_warnings,
+    model_routes,
     model_rule,
     route_language,
     route_report,
     save_settings,
 )
 from .setup_wizard import plan_setup
+from .shell import should_stream_progress
 from .updater import (
     apply_update_plan,
     can_apply_update,
@@ -65,6 +75,20 @@ class _Result:
     notice: dict[str, Any] | None = None
 
 
+class _ProgressLogger(StderrLogger):
+    """Defer warnings to the final result when progress output is disabled."""
+
+    def __init__(self, stream: bool) -> None:
+        self.stream = stream
+        self.warnings: list[str] = []
+
+    def emit(self, level: str, message: str, **fields: Any) -> None:
+        if self.stream:
+            super().emit(level, message, **fields)
+        elif level == "warning":
+            self.warnings.append(scrub(message))
+
+
 def _coerce(raw: str) -> Any:
     if raw.lower() in ("true", "false"):
         return raw.lower() == "true"
@@ -80,22 +104,30 @@ def _coerce(raw: str) -> Any:
 def _config(args: argparse.Namespace, path: Path) -> _Result:
     if args.action == "path":
         return _Result({"path": str(path)}, str(path))
+    warnings = []
     if args.action == "reset":
         reset_user_config(args.key, path=path)
     else:
         user = load_user_config(path)
         set_config_value(user, args.key, _coerce(args.value))
         save_user_config(user, path)
-    return _Result({"path": str(path), "key": args.key}, f"Updated {path}")
+        if warning := unknown_config_key_warning(args.key):
+            warnings.append(warning)
+    return _Result({"path": str(path), "key": args.key}, f"Updated {path}", warnings)
+
+
+def _finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _transcribe(
-    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, logger: StderrLogger
+    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, logger: _ProgressLogger
 ) -> _Result:
     values = {option.name: getattr(args, option.name, None) for option in fields(TranscribeOptions)}
     for key, value in values.items():
         if value is None:
             values[key] = config.get(key)
+    values["stream"] = logger.stream
     opts = TranscribeOptions(**{key: value for key, value in values.items() if value is not None})
     formats = parse_formats(args.formats or config["formats"])
     media = args.file.expanduser().resolve()
@@ -135,6 +167,14 @@ def _transcribe(
         "diarization": doc.diarization.to_dict(),
     }
     summary = f"{result.engine} ({result.model}) · {doc.language} · {len(doc.segments)} segments"
+    if device := doc.runtime_meta.get("actual_device"):
+        summary += f" · {device}"
+    elapsed = doc.runtime_meta.get("elapsed_sec")
+    rtf = doc.runtime_meta.get("rtf")
+    if _finite_number(elapsed):
+        summary += f" · {elapsed:.1f}s"
+        if _finite_number(rtf):
+            summary += f" (RTF {rtf:.3f})"
     summary += "".join(f"\n{path}" for path in outputs.values())
     notice = None
     if args.json or sys.stderr.isatty():
@@ -176,7 +216,7 @@ def _route(args: argparse.Namespace, config: dict[str, Any], paths: HomePaths) -
 
 
 def _setup(
-    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, logger: StderrLogger
+    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, logger: _ProgressLogger
 ) -> _Result:
     installed = {name for name in RECIPES if resolve_backend_runtime(name, paths=paths) is not None}
     plan = plan_setup(args, config, paths, probe_hardware(), installed)
@@ -203,6 +243,7 @@ def _setup(
                 mirror=plan.package_mirror,
                 accelerator=data["accelerator"],
                 logger=logger,
+                stream=logger.stream,
             )
             for name in data["missing"]
         ]
@@ -215,6 +256,7 @@ def _setup(
                 config=config,
                 engine=spec.engine,
                 logger=logger,
+                stream=logger.stream,
             )
             for spec in plan.downloads
         ]
@@ -237,13 +279,17 @@ def _confirm_update() -> bool:
         raise ConfigError("Update cancelled.", code="UPDATE_CANCELLED") from exc
 
 
-def _update(args: argparse.Namespace, config: dict[str, Any], paths: HomePaths) -> _Result:
+def _update(
+    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, *, stream: bool
+) -> _Result:
     allow_network = not args.no_update_check
     if args.check:
         return _Result(
             check_for_update(config, paths=paths, force=args.force, allow_network=allow_network)
         )
-    plan = perform_update(config, paths=paths, yes=args.yes, allow_network=allow_network)
+    plan = perform_update(
+        config, paths=paths, yes=args.yes, allow_network=allow_network, stream=stream
+    )
     summary = None
     if not args.yes and can_apply_update(plan):
         action = "Run asr-kit update --yes to apply this upgrade."
@@ -252,17 +298,48 @@ def _update(args: argparse.Namespace, config: dict[str, Any], paths: HomePaths) 
         print(scrub(display.update(plan)))
         if not _confirm_update():
             return _Result(plan, "Upgrade skipped.", next_action=action)
-        plan = apply_update_plan(plan)
+        plan = apply_update_plan(plan, stream=stream)
         summary = "Upgrade completed."
     if plan.get("returncode"):
         raise ConfigError("Upgrade command failed.", code="UPDATE_FAILED", details=plan)
     return _Result(plan, summary)
 
 
-def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
+def _remove_model(name: str, config: dict[str, Any], paths: HomePaths) -> _Result:
+    # Only the on-disk cache distinguishes the hub of a bare, uncatalogued repo ID.
+    spec = resolve_local_spec(name, paths, config)
+    receipt = remove_model(spec, paths=paths, config=config)
+    result = _Result(receipt)
+    if receipt["removed"]:
+        tags = model_routes(config)
+        languages = dict.fromkeys(
+            lang
+            for source in all_model_sources(spec)
+            for lang in tags.get((source.source, source.repo_id), ())
+        )
+        if languages:
+            result.warnings.append(
+                f"{receipt['alias']} is still used by active route(s): {', '.join(languages)}. "
+                "It will re-download on next use, or change it with "
+                "'asr-kit route set <lang> <model>'."
+            )
+    return result
+
+
+def _dispatch(args: argparse.Namespace, logger: _ProgressLogger) -> _Result:
     paths = HomePaths()
     if args.command == "config" and args.action != "show":
         return _config(args, args.config or paths.config_file)
+    if args.command == "models" and args.action == "path":
+        return _Result(
+            {
+                "models_dir": str(paths.models_dir),
+                "huggingface_dir": str(paths.models_dir / "huggingface"),
+                "modelscope_dir": str(paths.models_dir / "modelscope"),
+                "home_dir": str(paths.root),
+            },
+            str(paths.models_dir),
+        )
     editing = args.command == "setup" or (args.command == "route" and args.action != "show")
     new_file = editing and args.config is not None and not args.config.exists()
     config = load_config(None if new_file else args.config)
@@ -295,6 +372,7 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
             mirror=args.mirror or (mirror if mirror in ("tuna", "aliyun") else "default"),
             python_version=args.python_version,
             logger=logger,
+            stream=logger.stream,
         )
         if args.action == "repair":
             return _Result(repair_backend(args.name, accelerator=args.accelerator, **kwargs))
@@ -308,15 +386,24 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
                 None
                 if args.json
                 else display.models(
-                    rows, config, installed=args.installed, available=args.available
+                    rows,
+                    config,
+                    installed=args.installed,
+                    available=args.available,
+                    models_dir=paths.models_dir,
                 )
             )
             return _Result(rows, summary)
         if args.action == "pull":
             report = pull_model(
-                args.model, paths=paths, config=config, mirror=mirror, logger=logger
+                args.model,
+                paths=paths,
+                config=config,
+                mirror=mirror,
+                logger=None if args.json else logger,
+                stream=logger.stream,
             )
-            # Human mode already reports each failure immediately as the next source starts.
+            # Preserve the concise JSON warnings derived from individual attempts.
             warnings = (
                 [
                     f"{attempt['source']} failed: {attempt['reason']}"
@@ -328,17 +415,26 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
             )
             return _Result(report, warnings=warnings)
         if args.action == "rm":
-            return _Result(remove_model(args.model, paths=paths, config=config))
+            return _remove_model(args.model, config, paths)
         info = get_model_info(args.model, paths=paths, config=config)
-        return _Result(info, None if args.json else display.model_info(info, config))
-    return _update(args, config, paths)
+        return _Result(
+            info,
+            None if args.json else display.model_info(info, config, models_dir=paths.models_dir),
+        )
+    return _update(args, config, paths, stream=logger.stream)
 
 
 def _human(command: str, data: Any) -> str:
     if command == "models pull":
         return display.download(data)
+    if command == "models rm":
+        return display.model_removed(data)
     if command == "backend list":
         return display.backends(data)
+    if command in ("backend install", "backend repair"):
+        return display.backend_installed(data, repaired=command == "backend repair")
+    if command == "backend uninstall":
+        return display.backend_uninstalled(data)
     if command == "route show":
         return display.routes(data)
     if command == "doctor":
@@ -389,7 +485,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = args.command
         if hasattr(args, "action"):
             command += " " + args.action
-        _output(_dispatch(args, logger), command, args.json, logger)
+        progress = _ProgressLogger(should_stream_progress(args.json))
+        result = _dispatch(args, progress)
+        result.warnings = [*progress.warnings, *result.warnings]
+        _output(result, command, args.json, logger)
         return 0
     except ASRKitError as exc:
         error = exc

@@ -66,6 +66,73 @@ def test_byte_units(size, label):
     assert display.format_mb(900) == "900 MB"
 
 
+def test_models_path_and_uncached_hint(invoke, home):
+    assert invoke("models", "path").out == f"{home.models_dir}\n"
+    paths = invoke("--json", "models", "path")
+    assert paths["command"] == "models path" and not paths["warnings"]
+    assert paths["data"] == {
+        "models_dir": str(home.models_dir),
+        "huggingface_dir": str(home.models_dir / "huggingface"),
+        "modelscope_dir": str(home.models_dir / "modelscope"),
+        "home_dir": str(home.root),
+    }
+    assert not home.models_dir.exists()
+    for flags in ([], ["--installed"], ["--available"]):
+        footer = invoke("models", "list", *flags).out.splitlines()[-2:]
+        assert footer[0] == f"Model cache  {home.models_dir}  (set ASR_KIT_HOME to change root)"
+        assert footer[1].startswith("Tip:")
+    hint = invoke("models", "info", "tiny").out
+    assert f"Cache path       - (downloads to {home.models_dir})" in hint
+    assert invoke("models", "info", "tiny", "--json")["data"]["cache_path"] is None
+
+
+@pytest.mark.parametrize("machine", [True, False])
+def test_models_rm_summary_and_active_routes(invoke, home, machine):
+    hub = home.models_dir / "huggingface" / "hub"
+    for name in ("paraformer-zh", "ct-punc", "fsmn-vad"):
+        repo = hub / f"models--funasr--{name}"
+        repo.mkdir(parents=True)
+        (repo / "weights").write_bytes(b"x" * 1024)
+    invoke("route", "set", "ja", "paraformer-zh")
+    flags = ["--json"] if machine else []
+    result = invoke("models", "rm", "paraformer-zh", *flags)
+    if machine:
+        assert result["data"]["removed_aux"] == ["funasr/fsmn-vad", "funasr/ct-punc"]
+        assert result["data"]["reclaimed_bytes"] == 3072
+        (warning,) = result["warnings"]
+    else:
+        assert "Removed paraformer-zh (reclaimed 3 KB" in result.out
+        assert "removed unused aux funasr/fsmn-vad, funasr/ct-punc" in result.out
+        assert "pruned" not in result.out
+        warning = result.err
+        assert warning.startswith("[WARNING] ")
+    assert "active route(s): zh, ja." in warning and "asr-kit route set <lang> <model>" in warning
+    missing = invoke("models", "rm", "paraformer-zh", *flags)
+    if machine:
+        assert not missing["warnings"] and not missing["data"]["removed"]
+    else:
+        assert missing.out.strip() == "Model paraformer-zh is not installed." and not missing.err
+
+
+def test_remove_bare_repo_warns_for_alias_on_actual_hub(invoke, home):
+    (home.models_dir / "modelscope" / "custom" / "voice").mkdir(parents=True)
+    save_user_config(
+        {"model_aliases": {"meeting": {"repo_id": "custom/voice", "source": "modelscope"}}}
+    )
+    invoke("route", "set", "zh", "meeting")
+    receipt = invoke("models", "rm", "custom/voice", "--json")
+    assert receipt["data"]["removed"]
+    assert "active route(s): zh." in receipt["warnings"][0]
+
+
+def test_removal_summaries(invoke):
+    assert invoke("backend", "uninstall", "funasr").out == "Backend funasr is not installed.\n"
+    receipt = {"removed": True, "alias": "tiny", "reclaimed_bytes": 0, "pruned_blobs": 0}
+    assert display.model_removed(receipt) == "Removed tiny (reclaimed 0 B)"
+    assert "pruned 1 shared blob)" in display.model_removed({**receipt, "pruned_blobs": 1})
+    assert "pruned 12 shared blobs)" in display.model_removed({**receipt, "pruned_blobs": 12})
+
+
 def test_catalog_sections_filters_and_unchanged_rows(invoke, home):
     first = invoke("models", "list").out
     assert "Installed Models (0)\n(none installed yet)" in first
@@ -124,8 +191,11 @@ def test_auxiliary_status_and_model_info(invoke, home):
     vad = cache / "speech_fsmn_vad_zh-cn-16k-common-pytorch"
     vad.mkdir()
     (vad / "weights.bin").write_bytes(b"x" * 1024)
-    assert "ready" in invoke("models", "list", "--installed").out
+    installed = invoke("models", "list", "--installed").out
+    assert "ready" in installed and "0 B (+1 KB aux)" in installed
     summary = invoke("models", "info", "SenseVoiceSmall").out
+    assert "downloads to" not in summary
+    assert f"Cache path       {cache / 'SenseVoiceSmall'}" in summary
     for text in (
         "iic/SenseVoiceSmall",
         "funasr",
@@ -188,6 +258,7 @@ def test_backend_status_and_diagnostics(invoke, home, monkeypatch):
         },
     )
     report = invoke("doctor", "--no-network").out
+    assert "Models  0 cached  ·  0 B" in report and "Upgrade          " not in report
     for label in (
         f"asr-kit {__version__}",
         str(home.root),
@@ -222,6 +293,21 @@ def test_backend_status_and_diagnostics(invoke, home, monkeypatch):
     }
     assert doctor_json["data"]["hardware"] == hw
     assert "dont-print-this" not in json.dumps(doctor_json)
+    cache = home.models_dir / "huggingface" / "hub"
+    for model in ("tiny", "base"):
+        (cache / f"models--Systran--faster-whisper-{model}").mkdir(parents=True)
+    status = {
+        "current": __version__,
+        "latest": "0.2.0",
+        "update_available": True,
+        "upgrade_cmd": "asr-kit update --yes",
+        "release_url": "https://example.test/",
+    }
+    monkeypatch.setattr(doctor, "check_for_update", Mock(return_value=status))
+    report = invoke("doctor", "--no-network").out
+    assert "Models  2 cached (base, tiny)  ·  0 B" in report
+    assert "Upgrade          asr-kit update" in report.splitlines() and "--yes" not in report
+    assert invoke("doctor", "--no-network", "--json")["data"]["update_status"] == status
 
 
 def test_config_table_redacts_nested_values(invoke):
@@ -254,8 +340,18 @@ def test_update_plan_and_check(invoke, monkeypatch, available):
         output = invoke("update", *args).out
         assert "Current 0.1.0" in output and f"Latest {status['latest']}" in output
         assert ("Update available" if available else "Up to date") in output
-        assert "uv-tool" in output and "uv tool upgrade asr-kit" in output
+        assert "Install method   uv-tool" in output
+        assert ("Upgrade          uv tool upgrade asr-kit" in output) is available
         assert ("Run asr-kit update --yes" in output) == (available and not args)
+
+
+@pytest.mark.parametrize("state", [{"enabled": False}, {"latest": "0.1.3"}, {"latest": None}])
+def test_no_upgrade_command_when_unavailable(state):
+    status = {**state, "method": "pip", "upgrade_cmd": "asr-kit update --yes"}
+    view = display.update(status, upgrade_hint="asr-kit update")
+    assert "Install method   pip" in view and "Upgrade" not in view
+    done = display.update({**status, "executed": True, "command": "upgrade asr-kit"})
+    assert "Upgrade completed" in done and "Upgrade          upgrade asr-kit" in done
 
 
 @pytest.mark.parametrize(

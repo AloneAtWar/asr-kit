@@ -108,8 +108,10 @@ def _validate_options(accelerator: str, mirror: str) -> str | None:
     return _package_index(mirror)
 
 
-def _run_step(argv: list[str], step: str, *, timeout_sec: float = 1800) -> None:
-    result = run_cmd(argv, timeout_sec=timeout_sec)
+def _run_step(
+    argv: list[str], step: str, *, timeout_sec: float = 1800, stream: bool = False
+) -> None:
+    result = run_cmd(argv, timeout_sec=timeout_sec, stream_stderr=stream)
     if result.returncode:
         raise ConfigError(
             f"Backend installation failed during {step}.",
@@ -130,6 +132,7 @@ def install_backend(
     mirror: str = "default",
     paths: HomePaths | None = None,
     logger: StderrLogger | None = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     recipe = _recipe(backend)
     index = _validate_options(accelerator, mirror)
@@ -165,7 +168,7 @@ def install_backend(
             suggested_action=f"Run asr-kit backend repair {backend} to rebuild it.",
         ) from exc
     try:
-        _run_step(create, "environment creation")
+        _run_step(create, "environment creation", stream=stream)
         marker = env_dir / _INSTALLING
         marker.touch()
         remaining = list(packages)
@@ -180,6 +183,7 @@ def install_backend(
                 _run_step(
                     [*install, *torch, "--no-deps", "--index-url", torch_index],
                     "PyTorch wheel installation",
+                    stream=stream,
                 )
             _run_step(
                 [
@@ -192,10 +196,11 @@ def install_backend(
                     index or "https://pypi.org/simple",
                 ],
                 "PyTorch installation",
+                stream=stream,
             )
             remaining = [item for item in packages if item not in torch]
         index_args = ["--index-url", index] if index else []
-        _run_step([*install, *remaining, *index_args], "package installation")
+        _run_step([*install, *remaining, *index_args], "package installation", stream=stream)
         _run_step(
             [str(python), "-c", f"import {recipe.import_name}"], "import check", timeout_sec=120
         )
@@ -234,6 +239,7 @@ def repair_backend(
     mirror: str = "default",
     paths: HomePaths | None = None,
     logger: StderrLogger | None = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     _recipe(backend)
     paths = paths or HomePaths()
@@ -250,6 +256,7 @@ def repair_backend(
         mirror=mirror,
         paths=paths,
         logger=logger,
+        stream=stream,
     )
 
 

@@ -297,7 +297,7 @@ def test_upgrade_when_forced_check_fails_uses_only_fresh_cache(
     assert github.targets == [LATEST, LATEST, API]
     if age == 1:
         assert status["from_cache"] and status["latest"] == "0.2.0" and status["executed"]
-        run.assert_called_once_with(["upgrade"], timeout_sec=600)
+        run.assert_called_once_with(["upgrade"], timeout_sec=600, stream_stderr=False)
     else:
         assert not status["from_cache"] and status["latest"] is None and not status["executed"]
         run.assert_not_called()
@@ -335,14 +335,14 @@ def test_apply_exact_preview_once_without_rechecking(monkeypatch, paths):
     monkeypatch.setattr(updater, "detect_install_method", detect)
     monkeypatch.setattr(updater, "run_cmd", run)
     plan = updater.perform_update({}, paths=paths)
-    receipt = updater.apply_update_plan(plan)
+    receipt = updater.apply_update_plan(plan, stream=True)
     assert not plan["executed"] and receipt == {**plan, "executed": True, "returncode": 0}
     assert updater.apply_update_plan(receipt) == receipt
     assert not updater.apply_update_plan({**plan, "method": "editable"})["executed"]
     assert not updater.apply_update_plan({**plan, "argv": None})["executed"]
     check.assert_called_once_with({}, paths=paths, force=True, allow_network=True)
     detect.assert_called_once_with()
-    run.assert_called_once_with(plan["argv"], timeout_sec=600)
+    run.assert_called_once_with(plan["argv"], timeout_sec=600, stream_stderr=True)
 
 
 @pytest.mark.parametrize("elapsed", [0.5, 0.8, 0.9])

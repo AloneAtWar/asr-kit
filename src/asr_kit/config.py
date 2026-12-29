@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from difflib import get_close_matches
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -182,6 +183,34 @@ def get_config_value(config: Mapping[str, Any], key: str, default: Any = None) -
             return default
         value = value[name]
     return value
+
+
+def _dotted_keys(section: Mapping[str, Any], prefix: str = "") -> Iterator[str]:
+    for name, value in section.items():
+        key = prefix + name
+        yield key
+        if isinstance(value, Mapping):
+            yield from _dotted_keys(value, key + ".")
+
+
+def unknown_config_key_warning(key: str) -> str | None:
+    """Suggest corrections without restricting aliases, engine options or language codes."""
+    parts = _parts(key)
+    if parts[0] == "model_aliases":
+        return None
+    if len(parts) >= 3 and parts[0] == "engines" and parts[1] in DEFAULT_CONFIG["engines"]:
+        return None
+    if parts[:2] == ["routing", "by_language"] and (
+        len(parts) == 3 or (len(parts) == 4 and parts[3] in ("engine", "model"))
+    ):
+        return None
+    known = [*_dotted_keys(DEFAULT_CONFIG), "model_aliases"]
+    if key in known:
+        return None
+    matches = get_close_matches(key, known, n=1, cutoff=0.6)
+    if matches:
+        return f"Unknown config key {key!r} (did you mean {matches[0]!r}?)"
+    return f"Unknown config key {key!r}. Run 'asr-kit config show' to list supported keys."
 
 
 def set_config_value(config: dict[str, Any], key: str, value: Any) -> None:

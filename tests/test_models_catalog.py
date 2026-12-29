@@ -394,11 +394,93 @@ def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
         assert row["cached_source"] == "huggingface"
         assert row["installed"] and row["aux_installed"]
         assert row["cache_path"] == str(cache) and row["size_bytes"] == 8
-    assert catalog.remove_model("paraformer-zh", paths=paths)["removed"]
-    assert not primary.exists() and other.exists() and vad.exists() and punc.exists()
-    assert catalog.remove_model("sensevoice-small", paths=paths)["removed"]
-    assert not other.exists() and vad.exists()
+    result = catalog.remove_model("paraformer-zh", paths=paths)
+    assert result["removed_aux"] == ["funasr/ct-punc"]
+    assert not primary.exists() and other.exists() and vad.exists() and not punc.exists()
+    result = catalog.remove_model("sensevoice-small", paths=paths)
+    assert result["removed_aux"] == ["funasr/fsmn-vad"]
+    assert not other.exists() and not vad.exists()
     assert not catalog.list_models(paths=paths, installed_only=True)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_remove_orphan_aux_blobs_and_keep_shared_vad(paths, shared):
+    hub = paths.models_dir / "huggingface" / "hub"
+    primary = _blob(hub, "aa123", b"model")
+    vad = _blob(hub, "bb123", b"vad")
+    punc = _blob(hub, "cc123", b"punc")
+    cache = _link_weights(hub, "funasr/paraformer-zh", primary)
+    vad_dir = _link_weights(hub, "funasr/fsmn-vad", vad)
+    punc_dir = _link_weights(hub, "funasr/ct-punc", punc)
+    (cache / "config.json").write_bytes(b"{}")
+    (punc_dir / "config.json").hardlink_to(cache / "config.json")
+    if shared:
+        _hf_cache(paths, "FunAudioLLM/SenseVoiceSmall")
+    before = catalog.total_models_cache_size(paths)
+    result = catalog.remove_model("paraformer-zh", paths=paths)
+    assert result["cache_paths"] == [str(cache)]
+    assert result["removed_aux"] == (
+        ["funasr/ct-punc"] if shared else ["funasr/fsmn-vad", "funasr/ct-punc"]
+    )
+    assert result["pruned_blobs"] == (2 if shared else 3)
+    assert result["reclaimed_bytes"] == (11 if shared else 14)
+    assert before - catalog.total_models_cache_size(paths) == result["reclaimed_bytes"]
+    assert not any(path.exists() for path in (cache, primary, punc_dir, punc))
+    assert vad.exists() == vad_dir.exists() == shared
+
+
+def test_no_aux_cleanup_for_missing_primary(paths):
+    vad = _hf_cache(paths, "funasr/fsmn-vad")
+    punc = _hf_cache(paths, "funasr/ct-punc")
+    result = catalog.remove_model("paraformer-zh", paths=paths)
+    assert not result["removed"] and result["removed_aux"] == []
+    assert result["pruned_blobs"] == result["reclaimed_bytes"] == 0
+    assert vad.exists() and punc.exists()
+
+
+def test_other_custom_models_protect_primary_and_aux_by_hub(paths):
+    hub = paths.models_dir / "huggingface" / "hub"
+    primary = _cache(paths.models_dir / "modelscope" / "iic/SenseVoiceSmall")
+    ms_vad = _cache(paths.models_dir / "modelscope" / catalog.BUILTIN_MODELS[-1].aux_repos[0])
+    vad = _blob(hub, "aa123", b"vad")
+    _link_weights(hub, "funasr/fsmn-vad", vad)
+    _hf_cache(paths, "my/project")
+    config = {
+        "model_aliases": {
+            "same": "sensevoice-small",
+            "other": {
+                "repo_id": "my/project",
+                "source": "huggingface",
+                "aux_repos": ["funasr/fsmn-vad"],
+            },
+            "custom": {"repo_id": catalog.BUILTIN_MODELS[-1].aux_repos[0], "source": "modelscope"},
+            "unrelated": "bad-alias",
+        }
+    }
+    result = catalog.remove_model("same", paths=paths, config=config)
+    assert result["removed_aux"] == [] and not primary.exists()
+    assert vad.exists() and ms_vad.exists()
+    _cache(primary)
+    # An uncached alias no longer needs the HF auxiliary. Only the auxiliary lives on HF.
+    catalog.remove_model("other", paths=paths, config=config)
+    assert not vad.exists()
+    vad = _blob(hub, "aa123", b"vad")
+    _link_weights(hub, "funasr/fsmn-vad", vad)
+    result = catalog.remove_model("sensevoice-small", paths=paths, config=config)
+    assert result["removed_aux"] == ["funasr/fsmn-vad"]
+    assert result["pruned_blobs"] == 1 and result["reclaimed_bytes"] == 11
+    assert ms_vad.exists() and not vad.exists()
+
+
+def test_unsafe_auxiliary_aborts_entire_removal(paths):
+    primary = _hf_cache(paths, "funasr/paraformer-zh")
+    vad = _hf_cache(paths, "funasr/fsmn-vad")
+    external = _cache(paths.root / "external")
+    _link(primary.parent / "models--funasr--ct-punc", external, directory=True)
+    with pytest.raises(ConfigError) as failure:
+        catalog.remove_model("paraformer-zh", paths=paths)
+    assert failure.value.code == "UNSAFE_PATH"
+    assert primary.exists() and vad.exists() and (external / "weights.bin").exists()
 
 
 def test_prefer_complete_source_and_remove_both(paths):
@@ -417,9 +499,10 @@ def test_prefer_complete_source_and_remove_both(paths):
     assert catalog.resolve_cached_source(spec, paths) == (ms, primary, True)
     result = catalog.remove_model(spec.alias, paths=paths)
     assert result["cache_paths"] == [str(primary), str(alternate)]
-    assert result["reclaimed_bytes"] == 16 and result["pruned_blobs"] == 0
+    assert result["removed_aux"] == [*ms.aux_repos, *hf.aux_repos]
+    assert result["reclaimed_bytes"] == 48 and result["pruned_blobs"] == 0
     assert not primary.exists() and not alternate.exists()
-    assert all((root / repo).exists() for repo in ms.aux_repos)
+    assert not any((root / repo).exists() for repo in ms.aux_repos)
 
 
 def test_modern_ms_snapshots(paths):
@@ -437,7 +520,7 @@ def test_modern_ms_snapshots(paths):
     assert rows[0]["aux_installed"] and rows[0]["size_bytes"] == 4
     assert not catalog.remove_model("models/iic--SenseVoiceSmall", paths=paths)["removed"]
     assert catalog.remove_model(spec.alias, paths=paths)["removed"]
-    assert not primary.exists() and vad.exists()
+    assert not primary.exists() and not vad.exists()
 
 
 def test_unsafe_alternate_aborts_before_any_deletion(paths, tmp_path):
@@ -512,7 +595,7 @@ def test_ms_layouts_and_aux(paths, layout):
     assert len(rows) == 2
     assert catalog.remove_model("paraformer-zh", paths=paths)["removed"]
     assert not cached.exists()
-    assert all((root / repo).exists() for repo in spec.aux_repos)
+    assert not any((root / repo).exists() for repo in spec.aux_repos)
     assert catalog.remove_model("example/model", paths=paths)["removed"]
     assert not custom.exists()
 
@@ -622,8 +705,9 @@ def test_download_ignores_native_stdout(paths, tmp_path, monkeypatch, name, libr
     runtime = BackendRuntime("test", "direct", Path(sys.executable))
     monkeypatch.setattr(catalog, "resolve_backend_runtime", Mock(return_value=runtime))
 
-    def offline_run(argv, *, env, timeout_sec):
+    def offline_run(argv, *, env, timeout_sec, stream_stderr):
         # Disable imports from real site-packages, even if a hub SDK is installed.
+        assert not stream_stderr
         result = run_cmd([argv[0], "-E", "-S", *argv[1:]], cwd=tmp_path, env=env, timeout_sec=10)
         assert "native stdout" in result.stdout
         return result
@@ -687,7 +771,8 @@ def test_ms_gateway_error_then_hf_success(paths, monkeypatch, downloader):
     monkeypatch.setenv("HF_ENDPOINT", "https://stale.example")
     logger = Mock()
 
-    def download(argv, *, env, timeout_sec):
+    def download(argv, *, env, timeout_sec, stream_stderr):
+        assert stream_stderr
         if argv[3] == "modelscope":
             return CmdResult(1, "", GATEWAY, argv)
         assert env["HF_ENDPOINT"] == HF
@@ -697,7 +782,7 @@ def test_ms_gateway_error_then_hf_success(paths, monkeypatch, downloader):
         return CmdResult(0, "native stdout", "", argv)
 
     downloader.side_effect = download
-    result = catalog.pull_model("paraformer-zh", paths=paths, logger=logger)
+    result = catalog.pull_model("paraformer-zh", paths=paths, logger=logger, stream=True)
     assert result["fallback_used"] and result["source"] == result["source_label"] == "huggingface"
     assert result["repo_id"] == "funasr/paraformer-zh" and result["endpoint"] == HF
     failed, success = result["attempts"]
@@ -735,7 +820,8 @@ def test_all_download_attempts_fail(paths, downloader):
 def test_whisper_timeout_invalid_report_then_mirror(paths, monkeypatch, downloader):
     monkeypatch.setenv("HF_ENDPOINT", "https://first.example/hub")
 
-    def run(argv, *, env, timeout_sec):
+    def run(argv, *, env, timeout_sec, stream_stderr):
+        assert not stream_stderr
         endpoint = env["HF_ENDPOINT"]
         if endpoint == "https://first.example/hub":
             raise TransientError("timed out", code="COMMAND_TIMEOUT")

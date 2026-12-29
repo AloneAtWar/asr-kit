@@ -108,12 +108,17 @@ def test_local_engines_and_lid(tmp_path, media, monkeypatch, engine, device, acc
         progress_file=tmp_path / "progress",
         language="zh",
     )
-    recognizer = engine({}, paths=paths)
+    logger = Mock()
+    recognizer = engine({}, paths=paths, logger=logger)
     assert recognizer.is_available()
     doc = recognizer.transcribe(media, options)
     assert doc.audio_duration_sec == 10 and doc.runtime_meta["rtf"] == 0.125
     assert doc.runtime_meta["runtime_mode"] == "isolated"
     assert recognizer.detect_language(media, options) == ("zh", 0.7)
+    logger.info.assert_called_once_with(
+        f"Transcribing speech.wav with {engine.name} ({engine.default_model}) "
+        f"on {device if locked else 'cpu'}"
+    )
     assert pull.call_count == 2
     assert not lock.exists()
     if device == "cpu":
@@ -179,6 +184,7 @@ def test_partial_cache_pulls_with_fallback_before_gpu_lock(monkeypatch, home, me
 
     def download(argv, **kwargs):
         events.append(argv[3])
+        assert kwargs["stream_stderr"]
         if argv[3] == "modelscope":
             return CmdResult(1, "", "504 Gateway Time-out", argv)
         Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
@@ -201,8 +207,18 @@ def test_partial_cache_pulls_with_fallback_before_gpu_lock(monkeypatch, home, me
     monkeypatch.setattr(models_catalog, "run_cmd", download)
     monkeypatch.setattr(base, "acquire_gpu_lock", acquire)
     monkeypatch.setattr(base, "run_worker", worker)
-    FunASREngine({}, paths=home).transcribe(media, TranscribeOptions(device="cuda"))
-    assert events == ["modelscope", "huggingface", "lock", "worker"]
+
+    def log(message):
+        if message.startswith("Transcribing"):
+            assert gpu_lock_path(0, home.locks_dir).exists()
+            events.append("start")
+
+    logger = Mock()
+    logger.info.side_effect = log
+    FunASREngine({}, paths=home, logger=logger).transcribe(
+        media, TranscribeOptions(device="cuda", stream=True)
+    )
+    assert events == ["modelscope", "huggingface", "lock", "start", "worker"]
 
 
 @pytest.fixture
@@ -234,6 +250,7 @@ def _multipart(request):
 
 
 def test_cloud_multipart_success_with_retry(cloud, http_server, media):
+    cloud.logger = Mock()
     http_server.responses.extend(
         [
             (503, {}),
@@ -250,6 +267,7 @@ def test_cloud_multipart_success_with_retry(cloud, http_server, media):
     assert cloud.is_available()
     assert cloud.detect_language(media, TranscribeOptions()) is None
     doc = cloud.transcribe(media, TranscribeOptions(language="en", prompt="名字"))
+    cloud.logger.info.assert_called_once_with("Transcribing speech.wav with cloud-asr (remote)")
     assert len(http_server.requests) == 2
     assert _multipart(http_server.requests[-1]) == {
         "model": b"remote",

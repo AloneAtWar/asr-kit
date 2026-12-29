@@ -71,6 +71,8 @@ def model_routes(config: Mapping[str, Any]) -> dict[tuple[str, str], list[str]]:
     """Match aliases to catalog rows by repository, without scanning caches."""
     tags: dict[tuple[str, str], list[str]] = {}
     for lang, rule in config["routing"]["by_language"].items():
+        if not isinstance(rule, Mapping) or not isinstance(rule.get("engine"), str):
+            continue
         engine = rule["engine"]
         if engine == "cloud-asr":
             continue
