@@ -1,0 +1,195 @@
+"""Best-effort stable release notices and explicit, opt-in upgrades."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Mapping
+from contextlib import suppress
+from datetime import datetime, timezone
+from importlib import metadata
+from threading import Thread
+from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from . import __version__
+from ._files import atomic_write_text
+from .config import DEFAULT_CONFIG, HomePaths
+from .logging_utils import scrub
+from .shell import run_cmd
+
+
+def parse_semver(raw: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", raw.strip())
+    if not match:
+        return None
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+def _cached(paths: HomePaths, repo: str, ttl: float) -> dict[str, Any] | None:
+    try:
+        data = json.loads(paths.update_cache_file.read_bytes())
+        if not isinstance(data, dict) or data.get("repo") != repo:
+            return None
+        checked = datetime.fromisoformat(data["checked_at"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - checked).total_seconds()
+        if 0 <= age < ttl * 3600 and parse_semver(data["latest"]):
+            return data
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def _fetch_release(req: Request, timeout: float) -> dict[str, Any] | None:
+    """Bound DNS and multi-read delays as well as the socket timeout.
+
+    A late response cannot update the cache or keep the CLI alive.
+    """
+    data: dict[str, Any] | None = None
+
+    def fetch() -> None:
+        nonlocal data
+        try:
+            with urlopen(req, timeout=timeout) as response:
+                release = json.load(response)
+            if isinstance(release, dict):
+                data = release
+        except Exception:
+            # Release notices are optional, including on offline and rate-limited hosts.
+            return
+
+    thread = Thread(target=fetch, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return data
+
+
+def check_for_update(
+    config: Mapping[str, Any],
+    *,
+    paths: HomePaths | None = None,
+    force: bool = False,
+    allow_network: bool = True,
+    current_version: str = __version__,
+) -> dict[str, Any]:
+    settings = {**DEFAULT_CONFIG["update"], **config.get("update", {})}
+    status: dict[str, Any] = {
+        "enabled": bool(settings["enabled"]),
+        "current": current_version,
+        "latest": None,
+        "update_available": False,
+        "release_url": None,
+        "upgrade_cmd": "asr-kit update --yes",
+        "from_cache": False,
+        "checked_at": None,
+    }
+    if not status["enabled"] and not (force and allow_network):
+        return status
+    paths = paths or HomePaths()
+    repo = settings["repo"]
+    try:
+        release = None if force else _cached(paths, repo, float(settings["ttl_hours"]))
+        if release:
+            status["from_cache"] = True
+        elif allow_network:
+            req = Request(
+                f"https://api.github.com/repos/{repo}/releases/latest",
+                headers={"User-Agent": f"asr-kit/{current_version}"},
+            )
+            timeout = float(settings["timeout_sec"])
+            if timeout <= 0 or not math.isfinite(timeout):
+                return status
+            data = _fetch_release(req, timeout)
+            if not data:
+                return status
+            tag = data["tag_name"].strip()
+            if data.get("draft") or data.get("prerelease") or not parse_semver(tag):
+                return status
+            release = {
+                "repo": repo,
+                "latest": tag.removeprefix("v"),
+                "release_url": data.get("html_url")
+                or f"https://github.com/{repo}/releases/tag/{tag}",
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with suppress(OSError):
+                atomic_write_text(paths.update_cache_file, json.dumps(release))
+        if release:
+            latest = parse_semver(release["latest"])
+            current = parse_semver(current_version)
+            status.update(
+                latest=release["latest"],
+                release_url=release.get("release_url"),
+                checked_at=release["checked_at"],
+                update_available=bool(latest and current and latest > current),
+            )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError):
+        return status
+    return status
+
+
+def update_notice(status: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not status["update_available"]:
+        return None
+    return {key: status[key] for key in ("current", "latest", "release_url", "upgrade_cmd")}
+
+
+def envelope_update_notice(
+    config: Mapping[str, Any], *, paths: HomePaths | None = None, allow_network: bool = True
+) -> dict[str, Any] | None:
+    return update_notice(check_for_update(config, paths=paths, allow_network=allow_network))
+
+
+def detect_install_method() -> dict[str, Any]:
+    pip_target = "asr-kit"
+    with suppress(metadata.PackageNotFoundError, OSError, ValueError, AttributeError):
+        raw = metadata.distribution("asr-kit").read_text("direct_url.json")
+        direct = json.loads(raw) if raw else {}
+        if direct.get("dir_info", {}).get("editable"):
+            return {
+                "method": "editable",
+                "argv": None,
+                "command": "Update your source checkout and sync its environment manually.",
+            }
+        if direct.get("vcs_info", {}).get("vcs") == "git":
+            url = urlsplit(str(direct.get("url", "")))
+            if url.scheme in ("http", "https") and url.hostname:
+                # Never copy embedded credentials or signed query strings into a plan.
+                host = url.netloc.rpartition("@")[2]
+                pip_target = "git+" + url._replace(netloc=host, query="", fragment="").geturl()
+    executable = sys.executable.replace("\\", "/").lower()
+    if "/uv/tools/" in executable:
+        method, argv = "uv-tool", ["uv", "tool", "upgrade", "asr-kit"]
+    elif "/pipx/venvs/" in executable:
+        method, argv = "pipx", ["pipx", "upgrade", "asr-kit"]
+    else:
+        method, argv = "pip", [sys.executable, "-m", "pip", "install", "--upgrade", pip_target]
+    command = subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+    return {"method": method, "argv": argv, "command": command}
+
+
+def perform_update(
+    config: Mapping[str, Any],
+    *,
+    paths: HomePaths | None = None,
+    yes: bool = False,
+    allow_network: bool = True,
+) -> dict[str, Any]:
+    status = check_for_update(config, paths=paths, force=True, allow_network=allow_network)
+    method = detect_install_method()
+    plan = {**status, **method, "executed": False}
+    if not yes:
+        return plan
+    if method["method"] == "editable":
+        return {**plan, "reason": "editable_install"}
+    if status["update_available"] and method["argv"]:
+        result = run_cmd(method["argv"], timeout_sec=600)
+        plan.update(executed=True, returncode=result.returncode)
+        if result.returncode:
+            plan["stderr"] = scrub(result.stderr)[-2000:]
+    return plan

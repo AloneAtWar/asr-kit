@@ -1,0 +1,427 @@
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from asr_kit.errors import ASRKitError, ConfigError, FallbackError, TransientError
+from asr_kit.workers import _common, protocol
+from asr_kit.workers import faster_whisper_worker as fw
+from asr_kit.workers import funasr_worker as fun
+
+
+@pytest.fixture
+def worker(tmp_path):
+    (tmp_path / "offline_worker.py").write_text(
+        """
+import os, sys
+from asr_kit import errors
+from asr_kit.workers.protocol import worker_entrypoint
+
+def handle(req):
+    print("SDK progress")
+    os.write(1, b"native noise")
+    if req.get("crash"):
+        os.write(2, b"token=secretvalue")
+        os._exit(13)
+    if req.get("error"):
+        raise getattr(errors, req["error"])(
+            "message", code="SPECIFIC", suggested_action="try this", details={"device": 3}
+        )
+    if req.get("other"):
+        raise ValueError("token=secretvalue")
+    return {"echo": req, "env": os.environ["TEST_VAR"], "argv": sys.argv}
+
+raise SystemExit(worker_entrypoint(handle))
+""",
+        encoding="utf-8",
+    )
+
+    def run(request):
+        return protocol.run_worker(
+            Path(sys.executable),
+            "offline_worker",
+            request,
+            env={"PYTHONPATH": str(tmp_path), "TEST_VAR": "visible"},
+            timeout_sec=15,
+        )
+
+    return run
+
+
+def test_real_worker_protocol_with_native_logs(worker, capsys):
+    result = worker({"text": "语音", "extra": [1, 2]})
+    assert result["ok"] and result["env"] == "visible"
+    assert result["echo"] == {"text": "语音", "extra": [1, 2]}
+    assert not Path(result["argv"][2]).exists() and not Path(result["argv"][4]).exists()
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", [ASRKitError, TransientError, FallbackError, ConfigError])
+def test_structured_worker_errors(worker, kind):
+    with pytest.raises(kind) as error:
+        worker({"error": kind.__name__})
+    assert type(error.value) is kind
+    assert str(error.value) == "message"
+    assert error.value.code == "SPECIFIC"
+    assert error.value.suggested_action == "try this"
+    assert error.value.details == {"device": 3}
+
+
+@pytest.mark.parametrize(
+    ("mode", "code"), [("other", "WORKER_FAILED"), ("crash", "WORKER_CRASHED")]
+)
+def test_worker_crash_or_unexpected_exception(worker, mode, code):
+    with pytest.raises(FallbackError) as err:
+        worker({mode: True})
+    assert err.value.code == code
+    assert "secretvalue" not in str(err.value.to_dict())
+    if mode == "crash":
+        assert err.value.details["returncode"] == 13
+
+
+def test_worker_launch_timeout_cleans_files(monkeypatch):
+    mock = Mock(side_effect=TransientError("timeout"))
+    monkeypatch.setattr(protocol, "run_cmd", mock)
+    with pytest.raises(TransientError):
+        protocol.run_worker(Path(sys.executable), "module", {})
+    argv = mock.call_args.args[0]
+    assert not Path(argv[4]).exists() and not Path(argv[6]).exists()
+
+
+@pytest.fixture
+def job(tmp_path):
+    return {
+        "media_path": "audio.mp3",
+        "model": "small",
+        "repo_id": "org/repo",
+        "device": "auto",
+        "device_index": 1,
+        "language": "auto",
+        "batch_size": 8,
+        "compute_type": "float16",
+        "progress_file": str(tmp_path / "progress.json"),
+        "beam_size": 3,
+        "min_silence_duration_ms": 350,
+        "hotwords": "Orca",
+        "prompt": "Names",
+    }
+
+
+@pytest.fixture
+def whisper(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: 2)
+    )
+    module = SimpleNamespace(WhisperModel=Mock(), BatchedInferencePipeline=Mock())
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    monkeypatch.setattr(fw, "register_nvidia_dll_dirs", Mock())
+    return module
+
+
+def _info():
+    return SimpleNamespace(duration=20.0, language="en", language_probability=0.95)
+
+
+def _stream(count=1):
+    return (SimpleNamespace(text=" hello ", start=i, end=i + 1) for i in range(count))
+
+
+def test_batched_progress_and_options(whisper, job, monkeypatch):
+    runner = whisper.BatchedInferencePipeline.return_value
+    runner.transcribe.return_value = (_stream(12), _info())
+    progress = Mock(wraps=protocol.write_progress_atomic)
+    monkeypatch.setattr(_common, "write_progress_atomic", progress)
+    result = fw.handle_request(job)
+    fw.register_nvidia_dll_dirs.assert_called_once()
+    whisper.WhisperModel.assert_called_once_with(
+        "org/repo", device="cuda", device_index=1, compute_type="float16"
+    )
+    runner.transcribe.assert_called_once_with(
+        "audio.mp3",
+        language=None,
+        beam_size=3,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 350},
+        initial_prompt="Names",
+        hotwords="Orca",
+        batch_size=8,
+    )
+    assert result["segment_count"] == 12
+    assert result["segments"][0]["text"] == "hello"
+    meta = result["runtime_meta"]
+    assert meta["actual_device"] == "cuda" and meta["batched"] and meta["rtf"] is not None
+    updates = [call.args[1] for call in progress.call_args_list]
+    assert updates == [
+        {"progress": 0.0, "segment_count": 0},
+        {"progress": 0.5, "segment_count": 10, "current_seconds": 10, "total_seconds": 20},
+        {"progress": 1.0, "segment_count": 12, "current_seconds": 20, "total_seconds": 20},
+    ]
+    path = Path(job["progress_file"])
+    assert json.loads(path.read_bytes()) == updates[-1]
+    assert not list(path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("device", ["cpu", "auto"])
+def test_cpu_uses_requested_precision_and_batch(whisper, job, monkeypatch, device):
+    monkeypatch.setattr(sys.modules["ctranslate2"], "get_cuda_device_count", lambda: 0)
+    job.update(device=device, compute_type="float32", batch_size=3)
+    runner = whisper.BatchedInferencePipeline.return_value
+    runner.transcribe.return_value = (_stream(), _info())
+    meta = fw.handle_request(job)["runtime_meta"]
+    whisper.WhisperModel.assert_called_once_with(
+        "org/repo", device="cpu", device_index=0, compute_type="float32"
+    )
+    assert runner.transcribe.call_args.kwargs["batch_size"] == 3
+    assert meta["compute_type"] == "float32" and meta["batch_size"] == 3
+    assert meta["batched"] and meta["fallback_reason"] is None
+
+
+def test_auto_cpu_recomputes_host_gpu_defaults(whisper, job, monkeypatch):
+    monkeypatch.setattr(sys.modules["ctranslate2"], "get_cuda_device_count", lambda: 0)
+    job["cpu_options"] = {"compute_type": "auto", "batch_size": "auto"}
+    whisper.WhisperModel.return_value.transcribe.return_value = (_stream(), _info())
+    meta = fw.handle_request(job)["runtime_meta"]
+    assert (meta["actual_device"], meta["compute_type"], meta["batch_size"]) == ("cpu", "int8", 1)
+    assert meta["fallback_reason"] is None
+
+
+def test_cpu_batch_reduction_names_the_actual_device(whisper, job):
+    runner = whisper.BatchedInferencePipeline.return_value
+    runner.transcribe.side_effect = [MemoryError(), (_stream(), _info())]
+    meta = fw.handle_request({**job, "device": "cpu", "compute_type": "float32"})["runtime_meta"]
+    assert meta["batch_size"] == 4 and meta["fallback_reason"].startswith("CPU")
+
+
+def test_oom_during_lazy_iteration_restarts_with_smaller_batches(whisper, job):
+    attempts = []
+
+    def broken():
+        yield from _stream()
+        raise RuntimeError("CUDA out of memory")
+
+    def invoke(path, **kwargs):
+        batch = kwargs.get("batch_size", 1)
+        attempts.append(batch)
+        return (broken() if batch > 1 else _stream(), _info())
+
+    whisper.BatchedInferencePipeline.return_value.transcribe.side_effect = invoke
+    whisper.WhisperModel.return_value.transcribe.side_effect = invoke
+    result = fw.handle_request(job)
+    assert attempts == [8, 4, 2, 1]
+    assert result["segment_count"] == 1
+    assert result["runtime_meta"]["batch_size"] == 1
+    assert result["runtime_meta"]["actual_device"] == "cuda"
+    assert not result["runtime_meta"]["batched"]
+
+
+@pytest.mark.parametrize("stage", ["init", "decode"])
+def test_cuda_library_error_switches_only_auto_to_cpu(whisper, job, stage):
+    devices = []
+
+    def create(repo, **kwargs):
+        devices.append((kwargs["device"], kwargs["compute_type"]))
+        if kwargs["device"] == "cuda":
+            if stage == "init":
+                raise RuntimeError("cublas library missing")
+            return Mock(transcribe=Mock(side_effect=RuntimeError("CUDNN failed")))
+        return Mock(transcribe=Mock(return_value=(_stream(), _info())))
+
+    whisper.WhisperModel.side_effect = create
+    if stage == "decode":
+        job["batch_size"] = 1
+    meta = fw.handle_request(job)["runtime_meta"]
+    assert devices == [("cuda", "float16"), ("cpu", "int8")]
+    assert meta["actual_device"] == "cpu" and meta["fallback_reason"]
+    assert meta["batch_size"] == 1 and not meta["batched"]
+    with pytest.raises(FallbackError):
+        fw.handle_request({**job, "device": "cuda"})
+    assert devices[-1] == ("cuda", "float16") and len(devices) == 3
+
+
+def test_whisper_old_signature_and_no_pipeline(whisper, job):
+    del whisper.BatchedInferencePipeline
+
+    class Old:
+        def transcribe(self, path, language, beam_size, vad_filter, vad_parameters, initial_prompt):
+            return _stream(), _info()
+
+    whisper.WhisperModel.return_value = Old()
+    assert fw.handle_request(job)["runtime_meta"]["batch_size"] == 1
+
+
+def test_whisper_lid_does_not_decode(whisper, job):
+    def fail():
+        pytest.fail("must not decode segments")
+        yield
+
+    whisper.WhisperModel.return_value.transcribe.return_value = (fail(), _info())
+    assert fw.handle_request({**job, "action": "detect_language"}) == {
+        "language": "en",
+        "probability": 0.95,
+    }
+    assert not Path(job["progress_file"]).exists()
+
+
+@pytest.fixture
+def funasr(monkeypatch, job):
+    module = SimpleNamespace(AutoModel=Mock())
+    monkeypatch.setitem(sys.modules, "funasr", module)
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+    )
+    job.update(
+        model="paraformer-zh",
+        repo_id="iic/paraformer",
+        aux_repos=["iic/vad", "iic/punc"],
+        audio_duration_sec=5,
+    )
+    return module.AutoModel
+
+
+def test_paraformer_sentences_progress_and_hotwords(funasr, job, monkeypatch):
+    funasr.return_value.generate.return_value = [
+        {
+            "text": "你好",
+            "sentence_info": [
+                {"start": 50, "end": 800, "text": "你"},
+                {"start": 995, "end": 2200, "text": "好"},
+            ],
+        }
+    ]
+    progress = Mock(wraps=protocol.write_progress_atomic)
+    monkeypatch.setattr(_common, "write_progress_atomic", progress)
+    result = fun.handle_request(job)
+    kwargs = funasr.call_args.kwargs
+    assert kwargs["vad_model"] == "iic/vad" and kwargs["punc_model"] == "iic/punc"
+    assert kwargs["device"] == "cuda:1"
+    assert funasr.return_value.generate.call_args.kwargs["hotword"] == "Orca"
+    assert [(s["start_sec"], s["end_sec"]) for s in result["segments"]] == [
+        (0.05, 0.8),
+        (0.995, 2.2),
+    ]
+    assert result["detected_language"] == "zh"
+    assert [call.args[1] for call in progress.call_args_list] == [
+        {"progress": 0.0, "segment_count": 0, "current_seconds": 0, "total_seconds": 5},
+        {"progress": 1.0, "segment_count": 2, "current_seconds": 5, "total_seconds": 5},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected"), [([], (0, 5)), ([[100, 200], [400, 500]], (0.1, 0.5))]
+)
+def test_paraformer_text_and_token_fallback(funasr, job, tokens, expected):
+    funasr.return_value.generate.return_value = [{"text": "test", "timestamp": tokens}]
+    segment = fun.handle_request({**job, "device": "cpu"})["segments"][0]
+    assert (segment["start_sec"], segment["end_sec"]) == expected
+
+
+@pytest.mark.parametrize("rich", [True, False])
+def test_sensevoice_tags_language_and_lid(funasr, job, monkeypatch, rich):
+    job.update(model="sensevoice-small", repo_id="iic/SenseVoiceSmall", aux_repos=["iic/vad"])
+    post = SimpleNamespace(rich_transcription_postprocess=lambda raw: "processed")
+    monkeypatch.setitem(sys.modules, "funasr.utils.postprocess_utils", post if rich else None)
+    funasr.return_value.generate.return_value = [{"text": "<|en|><|NEUTRAL|><|Speech|><|woitn|>Hi"}]
+    result = fun.handle_request(job)
+    assert "punc_model" not in funasr.call_args.kwargs
+    args = funasr.return_value.generate.call_args.kwargs
+    assert args["language"] == "auto" and args["use_itn"]
+    assert result["segments"][0]["text"] == ("processed" if rich else "Hi")
+    assert result["detected_language"] == "en"
+    assert fun.handle_request({**job, "action": "detect_language"})["language"] == "en"
+
+
+def test_funasr_cuda_oom_and_strict_device(funasr, job, monkeypatch):
+    funasr.return_value.generate.side_effect = [
+        RuntimeError("CUDA out of memory"),
+        [{"text": "你好"}],
+    ]
+    meta = fun.handle_request(job)["runtime_meta"]
+    assert [call.kwargs["device"] for call in funasr.call_args_list] == ["cuda:1", "cpu"]
+    assert meta["actual_device"] == "cpu" and "memory" in meta["fallback_reason"]
+    funasr.side_effect = RuntimeError("CUDA out of memory")
+    with pytest.raises(FallbackError) as error:
+        fun.handle_request({**job, "device": "cuda"})
+    assert error.value.code == "CUDA_OOM"
+    monkeypatch.setattr(sys.modules["torch"].cuda, "is_available", lambda: False)
+    with pytest.raises(FallbackError) as error:
+        fun.handle_request({**job, "device": "cuda"})
+    assert error.value.code == "CUDA_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("case", ["ok", "invalid", "structured", "unexpected"])
+def test_entrypoint_writes_one_response(tmp_path, case, capsys):
+    req = tmp_path / "in.json"
+    response = tmp_path / "out.json"
+    req.write_bytes(b"[]" if case == "invalid" else b"{}")
+
+    def handler(payload):
+        print("backend detail")
+        if case == "structured":
+            raise ConfigError("invalid model", code="INVALID_MODEL")
+        if case == "unexpected":
+            raise RuntimeError("token=private")
+        return {"data": "done"}
+
+    status = protocol.worker_entrypoint(
+        handler, ["--request", str(req), "--response", str(response)]
+    )
+    reply = json.loads(response.read_bytes())
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert ("backend detail" in captured.err) == (case != "invalid")
+    assert not list(tmp_path.glob("*.tmp"))
+    if case == "ok":
+        assert status == 0 and reply == {"ok": True, "data": "done"}
+    else:
+        assert not reply["ok"] and status == 2 and "private" not in str(reply)
+        assert (
+            reply["error"]["code"]
+            == {
+                "invalid": "CONFIG_ERROR",
+                "structured": "INVALID_MODEL",
+                "unexpected": "WORKER_FAILED",
+            }[case]
+        )
+
+
+def test_invalid_progress_destination_is_not_fallbackable(job, tmp_path):
+    job["progress_file"] = str(tmp_path)
+    with pytest.raises(ConfigError) as error:
+        fw.handle_request(job)
+    assert error.value.code == "PROGRESS_WRITE_FAILED" and not error.value.fallbackable
+    with pytest.raises(ConfigError):
+        fw.handle_request({"action": "invalid"})
+
+
+def test_no_vad_clip_error_uses_unbatched_decode(whisper, job):
+    whisper.BatchedInferencePipeline.return_value.transcribe.side_effect = RuntimeError(
+        "No clip timestamps found."
+    )
+    whisper.WhisperModel.return_value.transcribe.return_value = (_stream(), _info())
+    result = fw.handle_request({**job, "vad_filter": False})
+    assert not result["runtime_meta"]["batched"]
+    assert "clip timestamps" in result["runtime_meta"]["fallback_reason"]
+    assert not whisper.WhisperModel.return_value.transcribe.call_args.kwargs["vad_filter"]
+
+
+def test_auto_discovery_failure_is_visible(whisper, job, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules["ctranslate2"],
+        "get_cuda_device_count",
+        Mock(side_effect=OSError("CUDA missing")),
+    )
+    whisper.WhisperModel.return_value.transcribe.return_value = (_stream(), _info())
+    meta = fw.handle_request(job)["runtime_meta"]
+    assert meta["actual_device"] == "cpu" and "CUDA missing" in meta["fallback_reason"]
+
+
+def test_unrelated_error_does_not_trigger_gpu_retry(whisper, job):
+    whisper.BatchedInferencePipeline.return_value.transcribe.side_effect = RuntimeError(
+        "missing room audio"
+    )
+    with pytest.raises(FallbackError, match="room audio"):
+        fw.handle_request(job)
+    whisper.WhisperModel.assert_called_once()
