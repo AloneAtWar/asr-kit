@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2
+
+Update-check reliability fix for shared/NAT/VPN IPs.
+
+- Switched release update checks to single-hop no-redirect `HEAD https://github.com/<repo>/releases/latest` (reading the `302 Location` tag directly) with GitHub REST API fallback, avoiding unauthenticated `HTTP 403` rate limits.
+- Raised default `update.timeout_sec` from `1.5s` to `3.0s` while keeping wall-clock bounds and 24-hour caching.
+
 ## v0.1.1
 
 CLI usability, routing policy management, and guided setup improvements.
