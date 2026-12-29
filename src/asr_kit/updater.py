@@ -11,11 +11,14 @@ import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
+from http.client import HTTPMessage
 from importlib import metadata
 from threading import Thread
-from typing import Any
+from time import monotonic
+from typing import IO, Any
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from . import __version__
 from ._files import atomic_write_text
@@ -45,28 +48,71 @@ def _cached(paths: HomePaths, repo: str, ttl: float) -> dict[str, Any] | None:
     return None
 
 
-def _fetch_release(req: Request, timeout: float) -> dict[str, Any] | None:
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> None:
+        return None
+
+
+def _redirect_tag(repo: str, headers: dict[str, str], timeout: float) -> str | None:
+    """Read GitHub's release redirect without fetching the destination page."""
+    req = Request(f"https://github.com/{repo}/releases/latest", headers=headers, method="HEAD")
+    try:
+        with build_opener(_NoRedirect()).open(req, timeout=timeout):
+            return None  # A successful response without a redirect has no tag.
+    except HTTPError as exc:
+        # urllib surfaces an unfollowed redirect as an HTTPError.
+        with exc:
+            if exc.code not in (301, 302, 307, 308):
+                return None
+            location = exc.headers.get("Location", "")
+
+    # Match the entire absolute URL, allowing case differences only in the origin and repo.
+    match = re.fullmatch(
+        rf"(?ai:https://github\.com/{re.escape(repo)})/releases/tag/(\S+)", location
+    )
+    return match[1] if match and parse_semver(match[1]) else None
+
+
+def _fetch_release(repo: str, current_version: str, timeout: float) -> dict[str, Any] | None:
     """Bound DNS and multi-read delays as well as the socket timeout.
 
     A late response cannot update the cache or keep the CLI alive.
     """
+    headers = {"User-Agent": f"asr-kit/{current_version}"}
+    deadline = monotonic() + timeout
     data: dict[str, Any] | None = None
 
     def fetch() -> None:
         nonlocal data
         try:
-            with urlopen(req, timeout=timeout) as response:
+            tag = _redirect_tag(repo, headers, timeout)
+        except Exception:
+            tag = None
+        if tag:
+            data = {"tag_name": tag}
+            return
+
+        remaining = deadline - monotonic()
+        if remaining <= 0.2:
+            return
+        try:
+            req = Request(f"https://api.github.com/repos/{repo}/releases/latest", headers=headers)
+            with urlopen(req, timeout=remaining) as response:
                 release = json.load(response)
             if isinstance(release, dict):
                 data = release
+        except HTTPError as exc:
+            exc.close()
         except Exception:
             # Release notices are optional, including on offline and rate-limited hosts.
             return
 
     thread = Thread(target=fetch, daemon=True)
     thread.start()
-    thread.join(timeout)
-    return data
+    thread.join(max(0.0, deadline - monotonic()))
+    return None if thread.is_alive() else data
 
 
 def check_for_update(
@@ -97,14 +143,10 @@ def check_for_update(
         if release:
             status["from_cache"] = True
         elif allow_network:
-            req = Request(
-                f"https://api.github.com/repos/{repo}/releases/latest",
-                headers={"User-Agent": f"asr-kit/{current_version}"},
-            )
             timeout = float(settings["timeout_sec"])
             if timeout <= 0 or not math.isfinite(timeout):
                 return status
-            data = _fetch_release(req, timeout)
+            data = _fetch_release(repo, current_version, timeout)
             if not data:
                 return status
             tag = data["tag_name"].strip()

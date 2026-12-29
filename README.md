@@ -325,10 +325,13 @@ write_outputs(doc, Path("out"), "talk", "json,vtt,txt")
 
 ### Update collaboration
 
-The release check reads the latest stable release from `AloneAtWar/asr-kit` on
-GitHub. A successful check is cached for 24 hours by default. The default network
-timeout is 1.5 seconds. Offline, malformed or unavailable release information
-leaves the command usable. `doctor --no-network` can reuse a fresh cache.
+The release check sends one `HEAD` request to the latest release page for
+`AloneAtWar/asr-kit` on GitHub. It reads the stable version from the redirect
+without downloading the page or using GitHub's REST API quota. If that fails
+and more than 0.2 seconds remain, it tries the REST API. Both requests share a
+default timeout of 3 seconds. Successful checks are cached for 24 hours by
+default. Offline, malformed or unavailable release information leaves the
+command usable. `doctor --no-network` can reuse a fresh cache.
 Disable passive checks with `ASR_KIT_NO_UPDATE_CHECK=1` or `update.enabled=false`.
 Manual checks with `update --check --force`, upgrade previews and `update --yes`
 still fetch release information. Pass `--no-update-check` to skip the check for

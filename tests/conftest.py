@@ -47,14 +47,19 @@ def http_server(monkeypatch):
             data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             state.requests.append((self.command, self.path, self.headers, data))
             code, payload = state.responses.pop(0)
-            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(code)
+            if self.command == "HEAD":
+                for name, value in payload.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                return
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        do_POST = do_GET = respond  # noqa: N815 - BaseHTTPRequestHandler dispatch names
+        do_POST = do_GET = do_HEAD = respond  # noqa: N815 - BaseHTTPRequestHandler dispatch names
 
         def log_message(self, *args):
             pass

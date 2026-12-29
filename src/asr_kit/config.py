@@ -53,7 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "repo": "AloneAtWar/asr-kit",
         "ttl_hours": 24,
-        "timeout_sec": 1.5,
+        "timeout_sec": 3.0,
     },
     "retry": asdict(RetryPolicy()),
 }

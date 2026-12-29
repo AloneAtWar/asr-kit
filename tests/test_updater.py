@@ -2,13 +2,17 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import OpenerDirector, Request
 
 import pytest
 
 from asr_kit import __version__, updater
 from asr_kit.config import HomePaths, load_config
 from asr_kit.shell import CmdResult
+
+LATEST = "https://github.com/AloneAtWar/asr-kit/releases/latest"
+TAG = "https://github.com/AloneAtWar/asr-kit/releases/tag/"
+API = "https://api.github.com/repos/AloneAtWar/asr-kit/releases/latest"
 
 
 @pytest.mark.parametrize(
@@ -35,35 +39,87 @@ def paths(tmp_path):
 
 @pytest.fixture
 def github(http_server, monkeypatch):
-    def get(request, *, timeout):
-        http_server.target = request.full_url
-        http_server.timeout = timeout
-        return urlopen(
-            Request(http_server.url, headers=dict(request.header_items())), timeout=timeout
-        )
+    """Run both urllib openers against loopback, including actual redirect handling."""
+    http_server.targets = []
+    http_server.timeouts = []
+    original_open = OpenerDirector.open
 
-    monkeypatch.setattr(updater, "urlopen", get)
+    def open_local(opener, request, data=None, timeout=None):
+        http_server.targets.append(request.full_url)
+        http_server.timeouts.append(timeout)
+        local = Request(
+            http_server.url, headers=dict(request.header_items()), method=request.get_method()
+        )
+        return original_open(opener, local, data, timeout)
+
+    monkeypatch.setattr(OpenerDirector, "open", open_local)
     return http_server
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_release_redirect_is_single_hop_and_repo_case_insensitive(github, paths, code):
+    github.responses.append((code, {"Location": TAG.lower() + "v0.2.0"}))
+    status = updater.check_for_update({}, paths=paths)
+    assert status["latest"] == "0.2.0" and status["update_available"]
+    assert status["release_url"] == TAG + "v0.2.0"
+    assert github.targets == [LATEST]
+    assert github.timeouts == [3.0]
+    assert github.requests[0][0] == "HEAD"
+    assert github.requests[0][2]["User-Agent"] == f"asr-kit/{__version__}"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        TAG.replace("https:", "http:") + "v0.2.0",
+        TAG.replace("github.com", "evil.example") + "v0.2.0",
+        TAG.replace("github.com", "github.com@evil.example") + "v0.2.0",
+        TAG.replace("AloneAtWar", "other") + "v0.2.0",
+        "https://github.com/AloneAtWar/asr-kit/releases",
+        "/AloneAtWar/asr-kit/releases/tag/v0.2.0",
+        TAG + "v1.0.0-rc.1",
+        TAG + "v0.2.0/extra",
+        TAG + "v0.2.0?query",
+        TAG + "v0.2.0#fragment",
+    ],
+)
+def test_invalid_redirect_is_never_followed_or_cached(github, paths, location):
+    github.responses.extend([(302, {"Location": location}), (403, {})])
+    status = updater.check_for_update({}, paths=paths)
+    assert github.targets == [LATEST, API]
+    assert status["latest"] is None and not status["update_available"]
+    assert status["release_url"] is None and not paths.update_cache_file.exists()
+
+
+@pytest.mark.parametrize("code", [200, 302, 303, 403, 404, 405])
+def test_unusable_head_falls_back_to_rest(github, paths, code):
+    headers = {} if code == 302 else {"Location": TAG + "v0.3.0"}
+    github.responses.extend(
+        [(code, headers), (200, {"tag_name": "v0.2.0", "html_url": "https://example.org/new"})]
+    )
+    status = updater.check_for_update({}, paths=paths)
+    assert github.targets == [LATEST, API]
+    assert [req[0] for req in github.requests] == ["HEAD", "GET"]
+    assert github.requests[1][2]["User-Agent"] == f"asr-kit/{__version__}"
+    assert 0.2 < github.timeouts[1] <= github.timeouts[0]
+    assert status["latest"] == "0.2.0" and status["release_url"] == "https://example.org/new"
 
 
 def test_check_cache_expiry_force_and_notice(github, paths):
     github.responses.extend(
         [
-            (200, {"tag_name": "v0.2.0", "html_url": "https://example.org/new"}),
-            (200, {"tag_name": "0.3.0"}),
-            (200, {"tag_name": "v0.4.0"}),
+            (302, {"Location": TAG + "v0.2.0"}),
+            (302, {"Location": TAG + "0.3.0"}),
+            (302, {"Location": TAG + "v0.4.0"}),
         ]
     )
     status = updater.check_for_update({}, paths=paths)
-    assert github.target == "https://api.github.com/repos/AloneAtWar/asr-kit/releases/latest"
-    assert github.timeout == 1.5 and github.requests[0][0] == "GET"
-    assert github.requests[0][2]["User-Agent"] == f"asr-kit/{__version__}"
     assert status["update_available"] and not status["from_cache"]
     assert status["latest"] == "0.2.0" and status["checked_at"]
     assert updater.envelope_update_notice({}, paths=paths) == {
         "latest": "0.2.0",
         "current": __version__,
-        "release_url": "https://example.org/new",
+        "release_url": TAG + "v0.2.0",
         "upgrade_cmd": "asr-kit update --yes",
     }
     cached = updater.check_for_update({}, paths=paths, current_version="0.2.0")
@@ -80,8 +136,8 @@ def test_check_cache_expiry_force_and_notice(github, paths):
 
 
 def test_no_network_and_disabled(paths, monkeypatch):
-    get = Mock()
-    monkeypatch.setattr(updater, "urlopen", get)
+    send = Mock()
+    monkeypatch.setattr(OpenerDirector, "open", send)
     monkeypatch.setenv("ASR_KIT_HOME", str(paths.root))
     monkeypatch.setenv("ASR_KIT_NO_UPDATE_CHECK", "1")
     config = load_config()
@@ -89,13 +145,13 @@ def test_no_network_and_disabled(paths, monkeypatch):
     assert not status["enabled"] and not status["update_available"]
     assert updater.check_for_update(config, force=True, allow_network=False) == status
     assert updater.envelope_update_notice({}, paths=paths, allow_network=False) is None
-    get.assert_not_called()
+    send.assert_not_called()
     assert not paths.root.exists()
 
 
 def test_manual_check_bypasses_disabled_passive_checks(github, paths):
     config = {"update": {"enabled": False}}
-    github.responses.append((200, {"tag_name": "v0.2.0"}))
+    github.responses.append((302, {"Location": TAG + "v0.2.0"}))
     status = updater.check_for_update(config, paths=paths, force=True)
     assert status["latest"] == "0.2.0" and status["update_available"]
     assert not status["from_cache"] and not status["enabled"]
@@ -112,32 +168,40 @@ def test_manual_check_bypasses_disabled_passive_checks(github, paths):
         (200, b"invalid"),
         (200, {"tag_name": "v1.0.0rc1"}),
         (200, {"tag_name": "v1.0.0", "prerelease": True}),
+        (200, {"tag_name": "v1.0.0", "draft": True}),
         (200, {"other": "unexpected"}),
     ],
 )
 def test_bad_release_is_silent(github, paths, status, payload):
-    github.responses.append((status, payload))
+    github.responses.extend([(405, {}), (status, payload)])
     result = updater.check_for_update({}, paths=paths)
+    assert github.targets == [LATEST, API]
     assert result["latest"] is None and not result["update_available"]
     assert not paths.update_cache_file.exists()
 
 
 @pytest.mark.parametrize("error", [URLError("offline"), TimeoutError(), OSError("no network")])
 def test_timeout_or_offline_never_raises(monkeypatch, paths, error):
-    monkeypatch.setattr(updater, "urlopen", Mock(side_effect=error))
+    send = Mock(side_effect=error)
+    monkeypatch.setattr(OpenerDirector, "open", send)
     assert updater.envelope_update_notice({}, paths=paths) is None
+    assert send.call_count == 2
+    assert not paths.update_cache_file.exists()
 
 
 def test_corrupt_cache_and_unwritable_cache_are_optional(github, paths, monkeypatch):
     paths.cache_dir.mkdir(parents=True)
     paths.update_cache_file.write_bytes(b"broken")
-    github.responses.append((200, {"tag_name": "v2.0.0"}))
+    github.responses.append(
+        (302, {"Location": "https://github.com/Org/project/releases/tag/v2.0.0"})
+    )
     monkeypatch.setattr(updater, "atomic_write_text", Mock(side_effect=PermissionError()))
     status = updater.check_for_update(
         {"update": {"repo": "org/project", "timeout_sec": 2}}, paths=paths
     )
     assert status["latest"] == "2.0.0" and not status["from_cache"]
-    assert github.target.endswith("/org/project/releases/latest") and github.timeout == 2
+    assert github.targets == ["https://github.com/org/project/releases/latest"]
+    assert github.timeouts == [2]
 
 
 @pytest.mark.parametrize(
@@ -233,20 +297,45 @@ def test_upgrade_plan_and_execution(monkeypatch, paths):
     run.assert_called_once()
 
 
-def test_stalled_network_cannot_hold_up_cli(monkeypatch, paths):
+@pytest.mark.parametrize("elapsed", [0.5, 0.8, 0.9])
+def test_fallback_uses_only_remaining_budget(monkeypatch, paths, elapsed):
+    clock = Mock(return_value=0.0)
+
+    def failed_head(*args):
+        clock.return_value = elapsed
+        raise URLError("HEAD unavailable")
+
+    get = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(updater, "monotonic", clock)
+    monkeypatch.setattr(updater, "_redirect_tag", failed_head)
+    monkeypatch.setattr(updater, "urlopen", get)
+    result = updater.check_for_update({"update": {"timeout_sec": 1}}, paths=paths)
+    assert result["latest"] is None and not result["update_available"]
+    if elapsed == 0.5:
+        get.assert_called_once()
+        assert get.call_args.kwargs["timeout"] == 0.5
+    else:
+        get.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["HEAD", "GET"])
+def test_stalled_network_cannot_hold_up_cli(monkeypatch, paths, method):
     from threading import Event
 
     release = Event()
     finished = Event()
 
-    def stalled(req, *, timeout):
+    def stalled(opener, req, data=None, timeout=None):
+        if req.get_method() != method:
+            raise URLError("try the fallback")
         release.wait(timeout=3)
         finished.set()
         raise TimeoutError()
 
-    monkeypatch.setattr(updater, "urlopen", stalled)
+    monkeypatch.setattr(OpenerDirector, "open", stalled)
     try:
-        result = updater.check_for_update({"update": {"timeout_sec": 0.05}}, paths=paths)
+        config = {"update": {"timeout_sec": 0.05 if method == "HEAD" else 0.5}}
+        result = updater.check_for_update(config, paths=paths)
         assert not result["update_available"] and not finished.is_set()
     finally:
         release.set()
