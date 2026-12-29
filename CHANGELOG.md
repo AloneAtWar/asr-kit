@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.4
+
+Accurate Hugging Face shared-blob sizing, safe cache reclamation, interactive update confirmation, and holistic CLI UX polish.
+
+- Fixed disk size accounting for Hugging Face 1.x shared-blob symlinks (`hub/blobs/<xx>/<sha256>`) with strict root containment and `(st_dev, st_ino)` deduplication, reporting accurate primary sizes, auxiliary sizes (`(+... aux)` in `models list` and `Auxiliary size` in `models info`), and deduplicated cache totals in `doctor`.
+- Upgraded `asr-kit models rm` to safely prune unreferenced auxiliary repositories (preserving shared dependencies still used by other cached models or custom aliases) and orphan Hugging Face shared blobs, reporting `removed_aux`, `pruned_blobs`, `reclaimed_bytes`, and warning when a removed model is still referenced by an active route.
+- Added `asr-kit models path [--json]` and surfaced the shared model cache path in `models list` and uncached `models info` views.
+- Upgraded bare `asr-kit update` in interactive terminals to prompt `Upgrade now? [Y/n]` and run the previewed installer command without re-fetching release metadata (`--json` and non-TTY streams stay non-interactive with clear `next_action`).
+- Added live redacted `stderr` progress streaming in interactive terminals for `backend install`/`repair`, `models pull`, `setup`, `update --yes`, and first-time downloads during `transcribe` (quiet in `--json` mode, routing warnings into the JSON envelope).
+- Enriched human `transcribe` summaries with actual device, elapsed time, and RTF; listed cached model aliases inline in `doctor` and omitted the `Upgrade` line when already up to date.
+- Added typo suggestions on `config set` for unknown keys (while keeping extensible sections allowed), completed `--help` descriptions for all subcommands and options, added human summaries for `backend` / `models rm`, and expanded `setup` Step 2 mirror descriptions.
+
 ## v0.1.3
 
 Multi-source automatic model failover and actionable error diagnostics.
