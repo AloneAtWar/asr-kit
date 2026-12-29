@@ -6,10 +6,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from asr_kit import __version__, cli, doctor, updater
+from asr_kit import __version__, cli, doctor, models_catalog, updater
+from asr_kit.backends import BackendRuntime
 from asr_kit.config import load_user_config
+from asr_kit.errors import ConfigError
 from asr_kit.models import TranscriptDoc, TranscriptSegment
 from asr_kit.router import TranscriptionResult
+from asr_kit.shell import CmdResult
 
 NOTICE = {
     "current": "0.1.0",
@@ -59,6 +62,9 @@ def test_doctor_compact_report_and_notice(monkeypatch, home, invoke):
 
 @pytest.mark.parametrize("machine", [True, False])
 def test_cli_subprocess_through_real_worker(media, tmp_path, monkeypatch, machine, home):
+    (home.models_dir / "huggingface" / "hub" / "models--Systran--faster-whisper-tiny").mkdir(
+        parents=True
+    )
     (tmp_path / "faster_whisper.py").write_text(
         """
 import os
@@ -117,6 +123,67 @@ class WhisperModel:
         "current_seconds": 2.0,
         "total_seconds": 2.0,
     }
+
+
+def test_fun_cli_first_pull_then_offline_reuse(media, home, tmp_path, monkeypatch):
+    """Use real downloader and worker subprocesses with offline stand-ins for both hubs."""
+    (tmp_path / "modelscope.py").write_text(
+        "def snapshot_download(repo):\n"
+        '    raise RuntimeError("<title>504 Gateway Time-out</title>")\n'
+    )
+    (tmp_path / "huggingface_hub.py").write_text(
+        """
+import os
+from pathlib import Path
+
+def snapshot_download(repo):
+    assert os.environ["HF_ENDPOINT"] == "https://huggingface.co"
+    target = Path(os.environ["HF_HUB_CACHE"]) / ("models--" + repo.replace("/", "--"))
+    target.mkdir(parents=True)
+    (target / "model.pt").write_bytes(b"fixture")
+    return target
+"""
+    )
+    (tmp_path / "torch.py").write_text("")
+    (tmp_path / "funasr.py").write_text(
+        """
+import os
+
+class AutoModel:
+    def __init__(self, **kwargs):
+        assert os.environ["HF_HUB_OFFLINE"] == "1"
+        assert kwargs["hub"] == "hf" and kwargs["model"] == "funasr/paraformer-zh"
+        assert kwargs["vad_model"] == "funasr/fsmn-vad" and kwargs["punc_model"] == "funasr/ct-punc"
+
+    def generate(self, **kwargs):
+        return [{"text": "hello", "start": 0, "end": 1000}]
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("HF_ENDPOINT", "https://stale.example")
+    argv = [
+        sys.executable,
+        "-m",
+        "asr_kit",
+        "transcribe",
+        str(media),
+        "--device",
+        "cpu",
+        "--model",
+        "paraformer-zh",
+        "--json",
+        "-f",
+        "txt",
+    ]
+    for first in (True, False):
+        result = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=25)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert json.loads(result.stdout)["data"]["repo_id"] == "funasr/paraformer-zh"
+        assert media.with_suffix(".txt").read_text(encoding="utf-8") == "hello\n"
+        if first:
+            assert "504 Gateway Time-out" in result.stderr and "huggingface" in result.stderr
+        else:
+            assert result.stderr == ""
 
 
 @pytest.fixture
@@ -222,6 +289,69 @@ def test_error_contract_and_no_input_overwrite(media, invoke, monkeypatch):
     assert "test-secret" not in json.dumps(unexpected)
 
 
+def test_human_error_shows_cause_and_hint(invoke, monkeypatch):
+    error = ConfigError(
+        "Install failed",
+        code="INSTALL_FAILED",
+        suggested_action="Check the connection.",
+        details={
+            "stderr": 'Traceback (most recent call last):\n  File "bad.py", line 1\n'
+            "OSError: token=hidden"
+        },
+    )
+    monkeypatch.setattr(cli, "install_backend", Mock(side_effect=error))
+    result = invoke("backend", "install", "funasr", code=2)
+    assert not result.out
+    assert result.err.splitlines() == [
+        "[ERROR] Install failed (INSTALL_FAILED)",
+        "  Cause: OSError: token=[redacted]",
+        "  Hint: Check the connection.",
+    ]
+    payload = invoke("backend", "install", "funasr", "--json", code=2)
+    assert "hidden" not in json.dumps(payload)
+    assert "Traceback" in payload["error"]["details"]["stderr"]
+    assert payload["next_action"] == error.suggested_action
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_download_failover_diagnostics(invoke, monkeypatch, success):
+    runtime = BackendRuntime("funasr", "direct", Path(sys.executable))
+    monkeypatch.setattr(models_catalog, "resolve_backend_runtime", Mock(return_value=runtime))
+
+    def run(argv, **kwargs):
+        if argv[3] == "modelscope":
+            return CmdResult(
+                1, "", "token=hidden\n<html><title>504 Gateway Time-out</title></html>", argv
+            )
+        if not success:
+            return CmdResult(2, "", "HTTPError: 503 unavailable Bearer hidden", argv)
+        Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
+        return CmdResult(0, "", "", argv)
+
+    monkeypatch.setattr(models_catalog, "run_cmd", run)
+    args = ("models", "pull", "paraformer-zh")
+    code = 0 if success else 2
+    output = invoke(*args, code=code)
+    payload = invoke(*args, "--json", code=code)
+    assert "hidden" not in output.err + output.out + json.dumps(payload)
+    assert "504 Gateway Time-out" in output.err and "<html>" not in output.err
+    if success:
+        assert (
+            output.out.strip() == "Downloaded paraformer-zh via huggingface (funasr/paraformer-zh)"
+        )
+        assert "[WARNING]" in output.err and "modelscope" in output.err
+        assert payload["warnings"] == ["modelscope failed: 504 Gateway Time-out"]
+        assert payload["data"]["fallback_used"] and len(payload["data"]["attempts"]) == 2
+    else:
+        assert not output.out and "(MODEL_DOWNLOAD_FAILED)" in output.err
+        assert "  - modelscope (iic/" in output.err
+        assert "  - huggingface (funasr/paraformer-zh): HTTPError: 503" in output.err
+        assert "  - hf-mirror (funasr/paraformer-zh): HTTPError: 503" in output.err
+        assert "  Hint: Check network" in output.err
+        assert len(payload["error"]["details"]["attempts"]) == 3
+        assert payload["error"]["code"] == "MODEL_DOWNLOAD_FAILED"
+
+
 @pytest.mark.parametrize("machine", [False, True])
 def test_config_commands(invoke, home, machine):
     flags = ["--json"] if machine else []
@@ -274,7 +404,15 @@ def test_backend_and_model_subcommands(invoke, monkeypatch, machine):
     if machine:
         assert info["data"]["repo_id"] == "Systran/faster-whisper-tiny"
     invoke("models", "rm", "tiny", *flags)
-    pull = Mock(return_value={"paths": ["cached"]})
+    pull = Mock(
+        return_value={
+            "alias": "tiny",
+            "repo_id": "Systran/faster-whisper-tiny",
+            "source_label": "hf-mirror",
+            "attempts": [],
+            "paths": ["cached"],
+        }
+    )
     monkeypatch.setattr(cli, "pull_model", pull)
     invoke(*flags, "models", "pull", "tiny", "--mirror", "hf-mirror")
     assert pull.call_args.kwargs["mirror"] == "hf-mirror"

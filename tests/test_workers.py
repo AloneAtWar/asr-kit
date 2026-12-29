@@ -296,6 +296,7 @@ def test_paraformer_sentences_progress_and_hotwords(funasr, job, monkeypatch):
     result = fun.handle_request(job)
     kwargs = funasr.call_args.kwargs
     assert kwargs["vad_model"] == "iic/vad" and kwargs["punc_model"] == "iic/punc"
+    assert kwargs["hub"] == "ms"
     assert kwargs["device"] == "cuda:1"
     assert funasr.return_value.generate.call_args.kwargs["hotword"] == "Orca"
     assert [(s["start_sec"], s["end_sec"]) for s in result["segments"]] == [
@@ -307,6 +308,16 @@ def test_paraformer_sentences_progress_and_hotwords(funasr, job, monkeypatch):
         {"progress": 0.0, "segment_count": 0, "current_seconds": 0, "total_seconds": 5},
         {"progress": 1.0, "segment_count": 2, "current_seconds": 5, "total_seconds": 5},
     ]
+
+
+@pytest.mark.parametrize(
+    "source,hub,expected",
+    [("huggingface", None, "hf"), ("modelscope", None, "ms"), ("modelscope", "hf", "hf")],
+)
+def test_fun_hub_selection(funasr, job, source, hub, expected):
+    funasr.return_value.generate.return_value = [{"text": "test"}]
+    fun.handle_request({**job, "source": source, "hub": hub})
+    assert funasr.call_args.kwargs["hub"] == expected
 
 
 @pytest.mark.parametrize(

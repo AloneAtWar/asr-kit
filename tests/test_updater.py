@@ -273,8 +273,38 @@ def test_managed_git_install_keeps_its_installer(monkeypatch, folder):
     )
 
 
+@pytest.mark.parametrize(("age", "enabled"), [(1, True), (1, False), (25, True)])
+def test_upgrade_when_forced_check_fails_uses_only_fresh_cache(
+    github, paths, monkeypatch, age, enabled
+):
+    github.responses.append((302, {"Location": TAG + "v0.2.0"}))
+    assert updater.check_for_update({}, paths=paths)["update_available"]
+    cache = json.loads(paths.update_cache_file.read_bytes())
+    cache["checked_at"] = (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat()
+    paths.update_cache_file.write_text(json.dumps(cache), encoding="utf-8")
+    github.responses.extend([(504, {}), (403, {})])
+    run = Mock(return_value=CmdResult(0, "", "", []))
+    monkeypatch.setattr(updater, "run_cmd", run)
+    monkeypatch.setattr(
+        updater, "detect_install_method", lambda: {"method": "pip", "argv": ["upgrade"]}
+    )
+    config = {"update": {"enabled": enabled}}
+    assert not updater.perform_update(config, paths=paths, yes=True, allow_network=False)[
+        "executed"
+    ]
+    status = updater.perform_update(config, paths=paths, yes=True)
+    assert status["enabled"] is enabled
+    assert github.targets == [LATEST, LATEST, API]
+    if age == 1:
+        assert status["from_cache"] and status["latest"] == "0.2.0" and status["executed"]
+        run.assert_called_once_with(["upgrade"], timeout_sec=600)
+    else:
+        assert not status["from_cache"] and status["latest"] is None and not status["executed"]
+        run.assert_not_called()
+
+
 def test_upgrade_plan_and_execution(monkeypatch, paths):
-    check = Mock(return_value={"update_available": True})
+    check = Mock(return_value={"update_available": True, "latest": "0.2.0"})
     run = Mock(return_value=CmdResult(0, "", "", []))
     method = {
         "method": "uv-tool",
@@ -290,7 +320,7 @@ def test_upgrade_plan_and_execution(monkeypatch, paths):
     status = updater.perform_update({}, yes=True)
     assert status["executed"] and status["returncode"] == 0
     assert run.call_args.args[0] == method["argv"]
-    check.return_value = {"update_available": False}
+    check.return_value = {"update_available": False, "latest": __version__}
     assert not updater.perform_update({}, yes=True)["executed"]
     method.update(method="editable", argv=None)
     assert updater.perform_update({}, yes=True)["reason"] == "editable_install"

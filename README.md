@@ -42,8 +42,8 @@ Run `asr-kit setup` in a terminal for a four-step wizard.
    missing selections, type backend names separated by commas, or enter `none`.
    The suggested accelerator is CUDA when an NVIDIA GPU is available and CPU
    otherwise. Existing environments are left in place.
-2. Keep the current Hugging Face mirror or select the official endpoint,
-   `hf-mirror` or a custom HTTP(S) URL.
+2. Keep the current download preference or choose `default`, `huggingface`,
+   `hf-mirror`, `modelscope` or a custom Hugging Face HTTP(S) URL.
 3. Choose the Chinese and default models and whether cloud fallback is allowed.
    The wizard offers models for the backends you have or plan to install.
 4. Review uncached default models. Press Enter to defer downloads or type
@@ -69,6 +69,40 @@ Use `--backends faster-whisper` to limit installation to one backend. The
 available after setup. It skips cloud models and downloads a shared repository
 once. `--local-only` removes cloud fallback. An explicit cloud route still takes
 priority. Review these with `asr-kit route show`.
+
+### Model downloads and failover
+
+`models pull`, `setup --pull-models` and first-time transcription use the same
+download order. Transcription and language detection reuse a complete cached
+model from either hub. If the model or a required auxiliary repository is
+missing, asr-kit downloads the set before taking the GPU lock.
+
+| `--mirror` | FunASR (`paraformer-zh` and `sensevoice-small`) | faster-whisper |
+| --- | --- | --- |
+| `default` | ModelScope → Hugging Face → hf-mirror | Hugging Face → hf-mirror |
+| `modelscope` | ModelScope → Hugging Face → hf-mirror | hf-mirror → Hugging Face |
+| `huggingface` or `hf` | Hugging Face → hf-mirror → ModelScope | Hugging Face → hf-mirror |
+| `hf-mirror` | hf-mirror → Hugging Face → ModelScope | hf-mirror → Hugging Face |
+| Custom HTTP(S) URL | Only that Hugging Face endpoint | Only that Hugging Face endpoint |
+
+For Hugging Face-only models, `default`, `huggingface` and `hf` try an existing
+`HF_ENDPOINT` first and skip duplicate endpoints. To restrict downloads to a
+private mirror, pass its URL explicitly. A custom ModelScope-only model uses
+ModelScope alone and rejects a Hugging Face URL. If an existing FunASR backend
+lacks `huggingface-hub`, run `asr-kit backend repair funasr`.
+
+```sh
+asr-kit models pull paraformer-zh --mirror huggingface
+asr-kit models pull sensevoice-small --mirror hf-mirror --json
+asr-kit models info paraformer-zh
+```
+
+On failure, stderr names the source, the cause and the next source to try.
+Successful JSON pulls include `source_label`, `endpoint`, `attempts` and
+`fallback_used`. If all sources fail, inspect `error.details.attempts` for
+each repository, concise reason and redacted stderr tail. For example, a
+504 from ModelScope can indicate a gateway or proxy issue. Check your proxy
+rules for the affected host or choose another first source.
 
 ### Runtime selection
 
@@ -161,7 +195,7 @@ for accepted arguments.
 | `backend uninstall NAME` | Remove a managed local environment. |
 | `models list` | Show installed models, available downloads and active language routes. Choose either `--installed` or `--available`, optionally with `--engine NAME`. |
 | `models info MODEL`, `models pull MODEL` | Inspect a cache entry or fetch the primary and auxiliary repositories. Pull accepts `--mirror ENDPOINT`. |
-| `models rm MODEL` | Remove the primary cached repository. Shared auxiliary repositories remain. |
+| `models rm MODEL` | Remove cached copies of the primary model from all hubs. Shared auxiliary repositories remain. |
 | `route show` | Inspect effective rules, backend and cache status, fallback order and LID clip length. |
 | `route set LANG MODEL [--engine NAME]` | Set a language or default route. Local models infer their engine. |
 | `route rm LANG`, `route reset` | Clear a language override or reset the routing section. |
@@ -182,7 +216,7 @@ for accepted arguments.
 | Recognition | `--beam-size N`, `--vad`, `--no-vad`, `--min-silence-duration-ms N`, `--prompt TEXT`, `--hotwords TEXT`. Support varies by engine. |
 | Files | `-f/--format CSV` can repeat. Default `json,srt`. Also supports `vtt,txt`. `-o/--out-dir DIR` defaults to the source directory. `--output-stem NAME` replaces the source stem. |
 | Progress | `--progress-file PATH` receives atomic JSON with `progress` from 0 to 1 and `segment_count` for local transcription. When duration is known, `current_seconds` and `total_seconds` show the position in the recording. Use a distinct path per job. |
-| Models | `--mirror default/hf-mirror/modelscope` or a custom Hugging Face HTTP(S) endpoint. |
+| Models | `--mirror default/huggingface/hf/hf-mirror/modelscope` or a custom Hugging Face HTTP(S) endpoint. |
 | Speakers | `--diarize`, `--diarize-backend NAME`, `--num-speakers N`, `--min-speakers N` and `--max-speakers N` require a plugin. `--no-speaker-prefix` hides labels in text and subtitles while preserving JSON. |
 
 Existing output files with the chosen names are replaced atomically, one file at a
@@ -341,8 +375,9 @@ When a transcribe or doctor envelope includes `update_available`, finish the
 requested work and tell the user the `current` and `latest` versions. Offer
 `release_url` and `upgrade_cmd`. Ask before upgrading. `asr-kit update --check
 --force` refreshes the status. `asr-kit update` previews the command. Only
-`asr-kit update --yes` executes it, and only for an available release. The
-updater recognizes uv tool, pipx, pip and editable installs. For pip installs
+`asr-kit update --yes` executes it, and only for an available release. If a
+refresh fails, the upgrade can still use a cached release within its TTL.
+The updater recognizes uv tool, pipx, pip and editable installs. For pip installs
 from Git over HTTP or HTTPS, the upgrade uses the original repository.
 Editable checkouts remain under the developer's control.
 

@@ -20,6 +20,7 @@ from .errors import ConfigError
 from .retry import RetryPolicy
 
 _BACKENDS = ("faster-whisper", "funasr", "cloud-asr")
+MODEL_MIRRORS = ("default", "modelscope", "huggingface", "hf", "hf-mirror")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "device": "auto",
@@ -57,6 +58,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "retry": asdict(RetryPolicy()),
 }
+
+
+def validate_mirror(mirror: str) -> str:
+    return mirror if mirror in MODEL_MIRRORS else validate_mirror_url(mirror)
 
 
 def validate_mirror_url(mirror: str) -> str:

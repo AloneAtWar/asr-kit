@@ -11,6 +11,19 @@ from asr_kit.config import HomePaths
 from asr_kit.errors import ConfigError, TransientError
 from asr_kit.shell import CmdResult, run_cmd
 
+HF = "https://huggingface.co"
+MIRROR = "https://hf-mirror.com"
+GATEWAY = """Traceback (most recent call last):
+  File "modelscope.py", line 42, in download
+modelscope_hub.errors.ServerError: [E1002] [504] <html>
+<head><title>504 Gateway Time-out</title></head>
+<body>Powered by Tengine</body></html>"""
+
+
+@pytest.fixture(autouse=True)
+def clean_endpoint(monkeypatch):
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
 
 @pytest.fixture
 def paths(tmp_path_factory):
@@ -51,6 +64,16 @@ def test_builtin_models_and_case_insensitive_aliases():
         *sense.aux_repos,
         "iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch",
     )
+    assert para.alt_sources == (
+        catalog.ModelSource(
+            "huggingface", "funasr/paraformer-zh", ("funasr/fsmn-vad", "funasr/ct-punc")
+        ),
+    )
+    assert sense.alt_sources == (
+        catalog.ModelSource("huggingface", "FunAudioLLM/SenseVoiceSmall", ("funasr/fsmn-vad",)),
+    )
+    for spec in (para, sense):
+        assert catalog.resolve_model_spec(spec.alt_sources[0].repo_id) == spec
 
 
 def test_catalog_size_and_vram_estimates(paths):
@@ -110,6 +133,8 @@ def test_default_and_mirror_environment(paths, monkeypatch):
     )
     for custom in ("https://my.example/hf", "http://localhost:8080"):
         assert catalog.model_cache_env(paths, mirror=custom)["HF_ENDPOINT"] == custom
+    for alias in ("hf", "huggingface"):
+        assert catalog.model_cache_env(paths, mirror=alias)["HF_ENDPOINT"] == HF
     assert catalog.model_cache_env(paths)["HF_ENDPOINT"] == "https://existing.example"
     assert not paths.root.exists()
 
@@ -122,6 +147,58 @@ def test_invalid_mirror(mirror, paths):
     with pytest.raises(ConfigError) as error:
         catalog.model_cache_env(paths, mirror=mirror)
     assert error.value.code == "INVALID_MIRROR"
+    with pytest.raises(ConfigError, match="mirror"):
+        catalog.download_candidates(catalog.resolve_model_spec("tiny"), mirror=mirror)
+
+
+@pytest.mark.parametrize(
+    ("mirror", "dual", "single"),
+    [
+        ("default", [None, HF, MIRROR], [HF, MIRROR]),
+        ("modelscope", [None, HF, MIRROR], [MIRROR, HF]),
+        ("hf", [HF, MIRROR, None], [HF, MIRROR]),
+        ("huggingface", [HF, MIRROR, None], [HF, MIRROR]),
+        ("hf-mirror", [MIRROR, HF, None], [MIRROR, HF]),
+    ],
+)
+def test_candidate_order(mirror, dual, single):
+    labels = {None: "modelscope", HF: "huggingface", MIRROR: "hf-mirror"}
+    for spec in catalog.BUILTIN_MODELS:
+        candidates = catalog.download_candidates(spec, mirror=mirror)
+        expected = dual if spec.engine == "funasr" else single
+        assert [item.endpoint for item in candidates] == expected
+        assert [item.label for item in candidates] == [labels[e] for e in expected]
+        for item in candidates:
+            assert catalog.ModelSource(
+                item.source, item.repo_id, item.aux_repos
+            ) in catalog.all_model_sources(spec)
+    custom = catalog.resolve_model_spec("iic/custom")
+    assert catalog.download_candidates(custom, mirror=mirror) == [
+        catalog.DownloadCandidate("modelscope", "modelscope", "iic/custom", (), None)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "expected"),
+    [
+        ("https://host.example/HF", ["https://host.example/HF", HF, MIRROR]),
+        ("HTTPS://HUGGINGFACE.CO:443/", [HF, MIRROR]),
+        (MIRROR + "/", [MIRROR, HF]),
+        ("invalid", [HF, MIRROR]),
+    ],
+)
+def test_hf_environment_preference_is_deduplicated(monkeypatch, endpoint, expected):
+    monkeypatch.setenv("HF_ENDPOINT", endpoint)
+    single = catalog.resolve_model_spec("medium")
+    for mirror in ("default", "hf", "huggingface"):
+        assert [c.endpoint for c in catalog.download_candidates(single, mirror=mirror)] == expected
+    for mirror in ("hf-mirror", "modelscope"):
+        assert [c.endpoint for c in catalog.download_candidates(single, mirror=mirror)] == [
+            MIRROR,
+            HF,
+        ]
+    dual = catalog.resolve_model_spec("paraformer-zh")
+    assert [c.endpoint for c in catalog.download_candidates(dual)] == [None, HF, MIRROR]
 
 
 def _cache(path):
@@ -129,6 +206,85 @@ def _cache(path):
     (path / "weights.bin").write_bytes(b"123456")
     (path / "subdir" / "config.json").write_bytes(b"{}")
     return path
+
+
+def _hf_cache(paths, repo):
+    return _cache(paths.models_dir / "huggingface" / "hub" / ("models--" + repo.replace("/", "--")))
+
+
+def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
+    para, sense = catalog.BUILTIN_MODELS[-2:]
+    primary = _hf_cache(paths, "funasr/paraformer-zh")
+    other = _hf_cache(paths, "FunAudioLLM/SenseVoiceSmall")
+    vad = _hf_cache(paths, "funasr/fsmn-vad")
+    assert catalog.resolve_cached_source(para, paths) == (para.alt_sources[0], primary, False)
+    assert catalog.resolve_cached_source(sense, paths) == (sense.alt_sources[0], other, True)
+    punc = _hf_cache(paths, "funasr/ct-punc")
+    rows = catalog.list_models(paths=paths, installed_only=True)
+    assert [row["alias"] for row in rows] == ["paraformer-zh", "sensevoice-small"]
+    assert len(catalog.list_models(paths=paths)) == 8
+    for row, cache in zip(rows, (primary, other), strict=True):
+        assert row == catalog.get_model_info(row["alias"], paths=paths)
+        assert row["cached_source"] == "huggingface"
+        assert row["installed"] and row["aux_installed"]
+        assert row["cache_path"] == str(cache) and row["size_bytes"] == 8
+    assert catalog.remove_model("paraformer-zh", paths=paths)["removed"]
+    assert not primary.exists() and other.exists() and vad.exists() and punc.exists()
+    assert catalog.remove_model("sensevoice-small", paths=paths)["removed"]
+    assert not other.exists() and vad.exists()
+    assert not catalog.list_models(paths=paths, installed_only=True)
+
+
+def test_prefer_complete_source_and_remove_both(paths):
+    spec = catalog.resolve_model_spec("paraformer-zh")
+    ms, hf = catalog.all_model_sources(spec)
+    root = paths.models_dir / "modelscope"
+    primary = _cache(root / ms.repo_id)
+    alternate = _hf_cache(paths, hf.repo_id)
+    assert catalog.resolve_cached_source(spec, paths) == (ms, primary, False)
+    _cache(root / ms.aux_repos[0])
+    _hf_cache(paths, hf.aux_repos[1])
+    assert not catalog.get_model_info(spec.alias, paths=paths)["aux_installed"]
+    _hf_cache(paths, hf.aux_repos[0])
+    assert catalog.resolve_cached_source(spec, paths) == (hf, alternate, True)
+    _cache(root / ms.aux_repos[1])
+    assert catalog.resolve_cached_source(spec, paths) == (ms, primary, True)
+    result = catalog.remove_model(spec.alias, paths=paths)
+    assert result["cache_paths"] == [str(primary), str(alternate)]
+    assert not primary.exists() and not alternate.exists()
+    assert all((root / repo).exists() for repo in ms.aux_repos)
+
+
+def test_modern_ms_snapshots(paths):
+    spec = catalog.resolve_model_spec("sensevoice-small")
+    root = paths.models_dir / "modelscope" / "models"
+    primary = root / "iic--SenseVoiceSmall"
+    revision = primary / "snapshots" / "master"
+    revision.mkdir(parents=True)
+    assert not catalog.list_models(paths=paths, installed_only=True)
+    (revision / "model.pt").write_bytes(b"real")
+    vad = root / spec.aux_repos[0].replace("/", "--") / "snapshots" / "master"
+    _cache(vad)
+    rows = catalog.list_models(paths=paths, installed_only=True)
+    assert len(rows) == 1 and rows[0]["alias"] == spec.alias
+    assert rows[0]["aux_installed"] and rows[0]["size_bytes"] == 4
+    assert not catalog.remove_model("models/iic--SenseVoiceSmall", paths=paths)["removed"]
+    assert catalog.remove_model(spec.alias, paths=paths)["removed"]
+    assert not primary.exists() and vad.exists()
+
+
+def test_unsafe_alternate_aborts_before_any_deletion(paths, tmp_path):
+    primary = _cache(paths.models_dir / "modelscope" / "iic" / "SenseVoiceSmall")
+    outside = _cache(tmp_path / "outside")
+    link = paths.models_dir / "huggingface" / "hub" / "models--FunAudioLLM--SenseVoiceSmall"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    with pytest.raises(ConfigError) as error:
+        catalog.remove_model("sensevoice-small", paths=paths)
+    assert error.value.code == "UNSAFE_PATH" and primary.exists() and outside.exists()
 
 
 def test_hf_cache_install_status_and_removal(tmp_path):
@@ -251,21 +407,34 @@ def test_pull_uses_isolated_python_cache_env_and_aux_repos(paths, monkeypatch, n
     execute = Mock(side_effect=download)
     monkeypatch.setattr(catalog, "run_cmd", execute)
     logger = Mock()
-    report = catalog.pull_model(name, paths=paths, mirror="hf-mirror", logger=logger)
+    report = catalog.pull_model(name, paths=paths, logger=logger)
     resolver.assert_called_once_with(model.engine, paths=paths)
     args = execute.call_args.args[0]
     assert args[:2] == [str(python), "-c"]
     assert args[3] == model.source and args[5:] == repos
     assert not Path(args[4]).exists()
     assert model.repo_id not in args[2]
-    assert execute.call_args.kwargs["env"] == catalog.model_cache_env(paths, mirror="hf-mirror")
+    assert execute.call_args.kwargs["env"] == catalog.model_cache_env(paths, mirror=model.source)
+    endpoint = HF if model.source == "huggingface" else None
     assert report == {
         "alias": model.alias,
         "repo_id": model.repo_id,
         "engine": model.engine,
         "source": model.source,
-        "mirror": "hf-mirror",
+        "source_label": model.source,
+        "mirror": "default",
+        "endpoint": endpoint,
         "paths": downloads,
+        "attempts": [
+            {
+                "source": model.source,
+                "hub": model.source,
+                "repo_id": model.repo_id,
+                "endpoint": endpoint,
+                "status": "ok",
+            }
+        ],
+        "fallback_used": False,
     }
     logger.info.assert_called_once()
 
@@ -329,5 +498,111 @@ def test_report_removed_on_timeout(paths, monkeypatch):
     monkeypatch.setattr(catalog, "run_cmd", run)
     with pytest.raises(TransientError) as error:
         catalog.pull_model("base", paths=paths)
-    assert error.value.code == "COMMAND_TIMEOUT"
-    assert not Path(run.call_args.args[0][4]).exists()
+    assert error.value.code == "MODEL_DOWNLOAD_FAILED"
+    assert run.call_count == 2
+    assert all(not Path(call.args[0][4]).exists() for call in run.call_args_list)
+    assert all(
+        a["reason"] == "timeout" and a["returncode"] is None
+        for a in error.value.details["attempts"]
+    )
+
+
+@pytest.fixture
+def downloader(monkeypatch):
+    runtime = BackendRuntime("test", "direct", Path(sys.executable))
+    monkeypatch.setattr(catalog, "resolve_backend_runtime", Mock(return_value=runtime))
+    execute = Mock()
+    monkeypatch.setattr(catalog, "run_cmd", execute)
+    return execute
+
+
+def test_ms_gateway_error_then_hf_success(paths, monkeypatch, downloader):
+    monkeypatch.setenv("HF_ENDPOINT", "https://stale.example")
+    logger = Mock()
+
+    def download(argv, *, env, timeout_sec):
+        if argv[3] == "modelscope":
+            return CmdResult(1, "", GATEWAY, argv)
+        assert env["HF_ENDPOINT"] == HF
+        assert env["HF_HUB_CACHE"] == env["HUGGINGFACE_HUB_CACHE"]
+        assert argv[5:] == ["funasr/paraformer-zh", "funasr/fsmn-vad", "funasr/ct-punc"]
+        Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
+        return CmdResult(0, "native stdout", "", argv)
+
+    downloader.side_effect = download
+    result = catalog.pull_model("paraformer-zh", paths=paths, logger=logger)
+    assert result["fallback_used"] and result["source"] == result["source_label"] == "huggingface"
+    assert result["repo_id"] == "funasr/paraformer-zh" and result["endpoint"] == HF
+    failed, success = result["attempts"]
+    assert failed["source"] == "modelscope" and failed["status"] == "failed"
+    assert failed["returncode"] == 1 and "504 Gateway Time-out" in failed["reason"]
+    assert "Tengine" not in failed["reason"] and "<html>" not in failed["reason"]
+    assert success["source"] == "huggingface" and success["status"] == "ok"
+    assert downloader.call_count == 2 and logger.warning.call_count == 1
+    assert "504 Gateway Time-out" in logger.warning.call_args.args[0]
+    assert "funasr/paraformer-zh" in logger.warning.call_args.args[0]
+    assert all(not Path(call.args[0][4]).exists() for call in downloader.call_args_list)
+
+
+def test_all_download_attempts_fail(paths, downloader):
+    downloader.side_effect = [
+        CmdResult(10, "", "x" * 2000 + "\n" + GATEWAY + "\ntoken=private", []),
+        TransientError("API timed out", code="COMMAND_TIMEOUT"),
+        CmdResult(0, "invalid", "", []),
+    ]
+    with pytest.raises(TransientError) as caught:
+        catalog.pull_model("sensevoice-small", paths=paths)
+    error = caught.value
+    assert error.code == "MODEL_DOWNLOAD_FAILED" and error.retryable
+    assert error.details["alias"] == "sensevoice-small"
+    attempts = error.details["attempts"]
+    assert [a["source"] for a in attempts] == ["modelscope", "huggingface", "hf-mirror"]
+    assert [a["returncode"] for a in attempts] == [10, None, 0]
+    assert all(a["status"] == "failed" and len(a["stderr"]) <= 1500 for a in attempts)
+    assert all(a["source"] in str(error) and a["reason"] in str(error) for a in attempts)
+    assert "504 Gateway Time-out" in str(error) and "Invalid download report" in str(error)
+    assert "private" not in json.dumps(error.to_dict())
+    assert "--mirror" in error.suggested_action and "proxy" in error.suggested_action
+
+
+def test_whisper_timeout_invalid_report_then_mirror(paths, monkeypatch, downloader):
+    monkeypatch.setenv("HF_ENDPOINT", "https://first.example/hub")
+
+    def run(argv, *, env, timeout_sec):
+        endpoint = env["HF_ENDPOINT"]
+        if endpoint == "https://first.example/hub":
+            raise TransientError("timed out", code="COMMAND_TIMEOUT")
+        if endpoint == HF:
+            return CmdResult(0, "", "progress log", argv)
+        assert endpoint == MIRROR and env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+        Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
+        return CmdResult(0, "", "", argv)
+
+    downloader.side_effect = run
+    result = catalog.pull_model("tiny", paths=paths)
+    assert result["source_label"] == "hf-mirror" and result["source"] == "huggingface"
+    assert result["endpoint"] == MIRROR and result["fallback_used"]
+    first, second, third = result["attempts"]
+    assert first["reason"] == "timed out"
+    assert "Invalid download report" in second["reason"] and second["returncode"] == 0
+    assert third["status"] == "ok" and third["repo_id"] == "Systran/faster-whisper-tiny"
+
+
+@pytest.mark.parametrize("name", ["tiny", "sensevoice-small", "paraformer-zh"])
+def test_private_mirror_never_falls_back(paths, downloader, monkeypatch, name):
+    monkeypatch.setenv("HF_ENDPOINT", HF)
+    monkeypatch.setenv("HUGGINGFACE_CO_STAGING", "1")
+    endpoint = "https://private.example/hf"
+    downloader.return_value = CmdResult(1, "", "403 Forbidden", [])
+    with pytest.raises(TransientError) as caught:
+        catalog.pull_model(name, paths=paths, mirror=endpoint)
+    downloader.assert_called_once()
+    assert downloader.call_args.kwargs["env"]["HF_ENDPOINT"] == endpoint
+    assert downloader.call_args.kwargs["env"]["HUGGINGFACE_CO_STAGING"] == "0"
+    assert downloader.call_args.args[0][3] == "huggingface"
+    assert len(caught.value.details["attempts"]) == 1
+    assert caught.value.details["attempts"][0]["endpoint"] == endpoint
+    with pytest.raises(ConfigError) as unsupported:
+        catalog.pull_model("iic/custom", paths=paths, mirror=endpoint)
+    assert unsupported.value.code == "INVALID_MIRROR"
+    downloader.assert_called_once()

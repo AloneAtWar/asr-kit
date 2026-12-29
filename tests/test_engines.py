@@ -8,6 +8,7 @@ from urllib.error import URLError
 
 import pytest
 
+from asr_kit import models_catalog
 from asr_kit.backends import BackendRuntime
 from asr_kit.config import HomePaths
 from asr_kit.engines import (
@@ -58,10 +59,26 @@ def test_local_engines_and_lid(tmp_path, media, monkeypatch, engine, device, acc
     monkeypatch.setattr(base, "probe_media_duration", Mock(return_value=10))
     lock = gpu_lock_path(1, paths.locks_dir)
 
+    def download(name, **kwargs):
+        assert not lock.exists()
+        assert kwargs["engine"] == engine.name and kwargs["paths"] == paths
+        assert kwargs["mirror"] == "hf-mirror"
+        spec = models_catalog.resolve_model_spec(name)
+        candidate = models_catalog.download_candidates(spec, mirror=kwargs["mirror"])[0]
+        return {
+            "source": candidate.source,
+            "repo_id": candidate.repo_id,
+            "endpoint": candidate.endpoint,
+        }
+
+    pull = Mock(side_effect=download)
+    monkeypatch.setattr(base, "pull_model", pull)
+
     def run(python, module, request, env):
         assert lock.exists() == locked
         assert python == runtime.python_path and module == engine.worker_module
         assert env["HF_ENDPOINT"] == "https://hf-mirror.com"
+        assert request["hub"] == "hf" and request["source"] == "huggingface"
         assert request["device_index"] == 1
         if request["action"] == "detect_language":
             assert request["language"] is None and request["progress_file"] is None
@@ -97,6 +114,7 @@ def test_local_engines_and_lid(tmp_path, media, monkeypatch, engine, device, acc
     assert doc.audio_duration_sec == 10 and doc.runtime_meta["rtf"] == 0.125
     assert doc.runtime_meta["runtime_mode"] == "isolated"
     assert recognizer.detect_language(media, options) == ("zh", 0.7)
+    assert pull.call_count == 2
     assert not lock.exists()
     if device == "cpu":
         probe.assert_not_called()
@@ -109,6 +127,9 @@ def test_missing_engine_and_direct_mode(monkeypatch, media, tmp_path):
     with pytest.raises(FallbackError):
         engine.transcribe(media, TranscribeOptions())
     runtime = BackendRuntime(engine.name, "direct", Path(sys.executable))
+    for spec in (engine.default_model, engine.lid_model):
+        repo = models_catalog.resolve_model_spec(spec).repo_id.replace("/", "--")
+        (engine.paths.models_dir / "huggingface" / "hub" / f"models--{repo}").mkdir(parents=True)
     monkeypatch.setattr(base, "resolve_backend_runtime", Mock(return_value=runtime))
     monkeypatch.setattr(base, "probe_nvidia_gpus", lambda: {"devices": []})
     run = Mock(return_value={"language": "en", "audio_duration_sec": 5})
@@ -117,6 +138,71 @@ def test_missing_engine_and_direct_mode(monkeypatch, media, tmp_path):
     assert run.call_args.args[2]["device"] == "cpu"
     run.return_value = {"language": None}
     assert engine.detect_language(media, TranscribeOptions()) is None
+
+
+@pytest.mark.parametrize("hub", ["hf", "ms"])
+def test_offline_fun_cache(tmp_path_factory, media, monkeypatch, hub):
+    paths = HomePaths(tmp_path_factory.mktemp("e"))
+    spec = models_catalog.resolve_model_spec("paraformer-zh")
+    source = spec.alt_sources[0] if hub == "hf" else spec
+    for repo in (source.repo_id, *source.aux_repos):
+        cache = paths.models_dir / source.source
+        directory = (
+            cache / "hub" / ("models--" + repo.replace("/", "--")) if hub == "hf" else cache / repo
+        )
+        directory.mkdir(parents=True)
+    runtime = BackendRuntime("funasr", "isolated", Path("test-python"), "cpu")
+    monkeypatch.setattr(base, "resolve_backend_runtime", Mock(return_value=runtime))
+    monkeypatch.setattr(base, "probe_media_duration", lambda path: 2)
+    monkeypatch.setattr(base, "pull_model", Mock(side_effect=AssertionError("Unexpected pull")))
+    run = Mock(return_value=TranscriptDoc("zh").to_dict())
+    monkeypatch.setattr(base, "run_worker", run)
+    doc = FunASREngine({}, paths=paths).transcribe(media, TranscribeOptions(device="cpu"))
+    request, env = run.call_args.args[2], run.call_args.kwargs["env"]
+    assert request["source"] == source.source and request["hub"] == hub
+    assert request["repo_id"] == doc.runtime_meta["repo_id"] == source.repo_id
+    assert request["aux_repos"] == source.aux_repos
+    assert env["HF_HUB_OFFLINE" if hub == "hf" else "FUNASR_MODELSCOPE_LOCAL_ONLY"] == "1"
+
+
+def test_partial_cache_pulls_with_fallback_before_gpu_lock(monkeypatch, home, media):
+    from asr_kit.shell import CmdResult
+
+    runtime = BackendRuntime("funasr", "isolated", Path("test-python"), "cuda")
+    for module in (base, models_catalog):
+        monkeypatch.setattr(module, "resolve_backend_runtime", Mock(return_value=runtime))
+    monkeypatch.setenv("HF_ENDPOINT", "https://old.example")
+    monkeypatch.setattr(base, "probe_nvidia_gpus", lambda: {"devices": []})
+    monkeypatch.setattr(base, "probe_media_duration", lambda path: 2)
+    (home.models_dir / "huggingface" / "hub" / "models--funasr--paraformer-zh").mkdir(parents=True)
+    events = []
+
+    def download(argv, **kwargs):
+        events.append(argv[3])
+        if argv[3] == "modelscope":
+            return CmdResult(1, "", "504 Gateway Time-out", argv)
+        Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
+        return CmdResult(0, "", "", argv)
+
+    real_lock = base.acquire_gpu_lock
+
+    def acquire(*args, **kwargs):
+        events.append("lock")
+        return real_lock(*args, **kwargs)
+
+    def worker(python, module, request, *, env):
+        events.append("worker")
+        assert gpu_lock_path(0, home.locks_dir).exists()
+        assert env["HF_ENDPOINT"] == "https://huggingface.co"
+        assert request["hub"] == "hf" and request["repo_id"] == "funasr/paraformer-zh"
+        assert request["aux_repos"] == ("funasr/fsmn-vad", "funasr/ct-punc")
+        return TranscriptDoc("zh").to_dict()
+
+    monkeypatch.setattr(models_catalog, "run_cmd", download)
+    monkeypatch.setattr(base, "acquire_gpu_lock", acquire)
+    monkeypatch.setattr(base, "run_worker", worker)
+    FunASREngine({}, paths=home).transcribe(media, TranscribeOptions(device="cuda"))
+    assert events == ["modelscope", "huggingface", "lock", "worker"]
 
 
 @pytest.fixture

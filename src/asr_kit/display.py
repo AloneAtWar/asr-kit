@@ -6,9 +6,41 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from .errors import ASRKitError
+from .logging_utils import extract_error_summary
 from .routing_config import model_routes
 
 Row = Mapping[str, Any]
+
+
+def error_details(error: ASRKitError) -> str:
+    """The stderr logger prefixes the first line and scrubs the complete message."""
+    lines = [f"{error} ({error.code})"]
+    attempts = error.details.get("attempts")
+    if isinstance(attempts, list) and attempts:
+        for attempt in attempts:
+            if not isinstance(attempt, Mapping) or attempt.get("status") in ("ok", "success"):
+                continue
+            label = attempt.get("source") or attempt.get("engine") or "attempt"
+            if repo := attempt.get("repo_id"):
+                label = f"{label} ({repo})"
+            reason = (
+                attempt.get("reason")
+                or attempt.get("message")
+                or attempt.get("code")
+                or attempt.get("status")
+                or "failed"
+            )
+            lines.append(f"  - {label}: {reason}")
+    elif cause := extract_error_summary(str(error.details.get("stderr") or "")):
+        lines.append(f"  Cause: {cause}")
+    if error.suggested_action:
+        lines.append(f"  Hint: {error.suggested_action}")
+    return "\n".join(lines)
+
+
+def download(data: Row) -> str:
+    return f"Downloaded {data['alias']} via {data['source_label']} ({data['repo_id']})"
 
 
 def display_width(text: str) -> int:
@@ -112,13 +144,17 @@ def models(rows: list[dict[str, Any]], config: Row, *, installed: bool, availabl
 
 def model_info(row: Row, config: Row) -> str:
     tags = model_routes(config).get((row["source"], row["repo_id"]), ())
-    auxiliary = "\n".join(f"                 {repo}" for repo in row["aux_repos"])
+    source = next(
+        (alt for alt in row.get("alt_sources", ()) if alt["source"] == row.get("cached_source")),
+        row,
+    )
+    auxiliary = "\n".join(f"                 {repo}" for repo in source["aux_repos"])
     return "\n".join(
         [
             f"{row['alias']}  ·  {row['description']}",
-            f"Repository ID    {row['repo_id']}",
+            f"Repository ID    {source['repo_id']}",
             f"Engine           {row['engine']}",
-            f"Source           {row['source']}",
+            f"Source           {source['source']}",
             f"Aliases          {_joined(row['aliases'])}",
             f"Languages        {_joined(row['languages'])}",
             f"Approx. size     {format_mb(row['approx_size_mb'])}",

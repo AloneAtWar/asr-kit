@@ -61,6 +61,16 @@ def test_four_steps_default_enter(invoke, wizard, cuda):
     assert load_user_config()["mirror"] == "default"
 
 
+@pytest.mark.parametrize("choice,mirror", [("4", "huggingface"), ("hf", "hf"), ("5", "modelscope")])
+def test_setup_named_sources(invoke, wizard, choice, mirror):
+    assert invoke("setup", "--json", "--mirror", mirror)["data"]["mirror"] == mirror
+    wizard.prompt.side_effect = ["", "", choice, "", "", "", "y"]
+    invoke("setup")
+    assert load_user_config()["mirror"] == mirror
+    assert wizard.install.call_args.kwargs["mirror"] == "default"
+    assert wizard.pull.call_args.kwargs["mirror"] == mirror
+
+
 def test_select_mirror_models_privacy_and_download(invoke, wizard):
     save_user_config({"beam_size": 7, "routing": {"lid_clip_sec": 17}})
     wizard.prompt.side_effect = ["", "cpu", "2", "2", "3", "2", "Y"]

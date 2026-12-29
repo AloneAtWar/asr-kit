@@ -223,6 +223,14 @@ def perform_update(
     allow_network: bool = True,
 ) -> dict[str, Any]:
     status = check_for_update(config, paths=paths, force=True, allow_network=allow_network)
+    if allow_network and status["latest"] is None:
+        # A manual refresh bypasses the passive-check preference, including on a cache hit.
+        settings = {**config.get("update", {}), "enabled": True}
+        cached = check_for_update(
+            {**config, "update": settings}, paths=paths, force=False, allow_network=False
+        )
+        if cached["from_cache"]:
+            status = {**cached, "enabled": status["enabled"]}
     method = detect_install_method()
     plan = {**status, **method, "executed": False}
     if not yes:

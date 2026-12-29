@@ -7,6 +7,24 @@ from asr_kit.config import DEFAULT_CONFIG, load_config, load_user_config, save_u
 from asr_kit.engines import FasterWhisperEngine, FunASREngine
 
 
+def test_route_and_catalog_use_complete_hf_set(invoke, home):
+    cache = home.models_dir / "huggingface" / "hub"
+    for repo in ("funasr--paraformer-zh", "funasr--fsmn-vad"):
+        (cache / f"models--{repo}").mkdir(parents=True)
+    assert not invoke("route", "show", "--json")["data"]["routes"][0]["model_cached"]
+    (cache / "models--funasr--ct-punc").mkdir()
+    assert invoke("route", "show", "--json")["data"]["routes"][0]["model_cached"]
+    assert "cached" in next(
+        line for line in invoke("route", "show").out.splitlines() if line.startswith("zh")
+    )
+    summary = invoke("models", "info", "paraformer-zh").out
+    assert "huggingface" in summary and "funasr/ct-punc" in summary
+    assert "Routes           zh" in summary
+    installed = invoke("models", "list", "--installed").out
+    row = next(line for line in installed.splitlines() if line.startswith("paraformer-zh"))
+    assert "zh" in row.split() and "ready" in row
+
+
 def test_show_effective_routes_and_availability(invoke, home, monkeypatch):
     python = venv_python_path(home.envs_dir / "funasr")
     python.parent.mkdir(parents=True)

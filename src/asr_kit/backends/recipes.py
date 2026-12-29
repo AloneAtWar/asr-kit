@@ -15,7 +15,14 @@ class BackendRecipe:
     description: str = ""
 
 
-_FUNASR_PACKAGES = ("torch", "torchaudio", "funasr>=1.1.0", "modelscope>=1.18.0", "soundfile")
+_FUNASR_PACKAGES = (
+    "torch",
+    "torchaudio",
+    "funasr>=1.1.0",
+    "modelscope>=1.18.0",
+    "soundfile",
+    "huggingface-hub",
+)
 
 RECIPES = {
     "faster-whisper": BackendRecipe(
@@ -34,6 +41,6 @@ RECIPES = {
         cpu_packages=_FUNASR_PACKAGES,
         cuda_index_url="https://download.pytorch.org/whl/cu124",
         cpu_index_url="https://download.pytorch.org/whl/cpu",
-        description="FunASR models with PyTorch and ModelScope.",
+        description="FunASR models with PyTorch, ModelScope and Hugging Face.",
     ),
 }

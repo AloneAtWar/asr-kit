@@ -65,8 +65,10 @@ def _infer(request: dict[str, Any], device: str) -> TranscriptDoc:
     funasr = import_module("funasr")
     sensevoice = "sensevoice" in request["repo_id"].lower()
     aux = request.get("aux_repos", ())
+    hub = request.get("hub") or ("hf" if request.get("source") == "huggingface" else "ms")
     init: dict[str, Any] = {
         "model": request["repo_id"],
+        "hub": hub,
         "device": device,
         "disable_update": True,
         "disable_pbar": True,

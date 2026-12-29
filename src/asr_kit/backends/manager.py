@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .._files import atomic_write_text, checked_subdir, directory_size
-from ..config import DEFAULT_CONFIG, HomePaths, validate_mirror_url
+from ..config import DEFAULT_CONFIG, MODEL_MIRRORS, HomePaths, validate_mirror_url
 from ..errors import ConfigError
 from ..gpu import probe_nvidia_gpus
 from ..logging_utils import StderrLogger, scrub
@@ -95,7 +95,7 @@ def resolve_backend_runtime(
 
 
 def _package_index(mirror: str) -> str | None:
-    if mirror in {"default", "hf-mirror", "modelscope"}:
+    if mirror in MODEL_MIRRORS:
         return None
     if mirror in _INDEXES:
         return _INDEXES[mirror]

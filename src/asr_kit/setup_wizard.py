@@ -11,10 +11,10 @@ from typing import Any
 
 from . import display
 from .backends import RECIPES
-from .config import HomePaths, set_config_value, validate_mirror_url
+from .config import MODEL_MIRRORS, HomePaths, set_config_value, validate_mirror, validate_mirror_url
 from .errors import ConfigError
 from .logging_utils import scrub
-from .models_catalog import ModelSpec, model_cache_env, resolve_model_spec
+from .models_catalog import ModelSpec, resolve_model_spec
 from .router import _default_model
 from .routing_config import cached_model, model_rule
 
@@ -63,12 +63,13 @@ def _backend_selection(
 
 def _mirror(current: str) -> str:
     print("\nStep 2/4 — Model Download Mirror")
-    print("  1) default (official)   2) hf-mirror (China mirror)   3) custom URL")
+    print("  1) default   2) hf-mirror   3) custom URL   4) huggingface (hf)   5) modelscope")
     print(f"  Enter keeps {scrub(current)}.")
-    choice = _choices("Hugging Face mirror", ["1", "2", "3", "keep"], "keep")
+    choices = {"1": "default", "2": "hf-mirror", "4": "huggingface", "5": "modelscope"}
+    choice = _choices("Preferred source", [*choices, "3", "keep", *MODEL_MIRRORS], "keep")
     if choice == "3":
         return validate_mirror_url(input("Mirror URL (HTTP or HTTPS) ").strip())
-    return {"1": "default", "2": "hf-mirror"}.get(choice, current)
+    return current if choice == "keep" else choices.get(choice, choice)
 
 
 def _select_model(
@@ -154,7 +155,7 @@ def plan_setup(
         mirror = "default"
     if interactive:
         mirror = _mirror(mirror)
-    model_cache_env(paths, mirror=mirror)
+    validate_mirror(mirror)
     if interactive or (args.mirror is not None and package_mirror == "default"):
         changes["mirror"] = mirror
 

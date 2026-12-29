@@ -6,6 +6,34 @@ import pytest
 from asr_kit import __version__, cli, display, doctor
 from asr_kit.backends import venv_python_path
 from asr_kit.config import save_user_config
+from asr_kit.errors import FallbackError
+
+
+def test_failed_engine_details_and_download_summary():
+    error = FallbackError(
+        "No engine completed transcription.",
+        code="ALL_ASR_FAILED",
+        details={
+            "attempts": [
+                {"engine": "funasr", "status": "unavailable"},
+                {"engine": "faster-whisper", "status": "failed", "message": "Out of memory"},
+                {"engine": "cloud-asr", "status": "failed", "code": "CLOUD_ASR_REJECTED"},
+                {"engine": "ignore", "status": "success"},
+            ]
+        },
+        suggested_action="Install a backend.",
+    )
+    assert display.error_details(error).splitlines() == [
+        "No engine completed transcription. (ALL_ASR_FAILED)",
+        "  - funasr: unavailable",
+        "  - faster-whisper: Out of memory",
+        "  - cloud-asr: CLOUD_ASR_REJECTED",
+        "  Hint: Install a backend.",
+    ]
+    summary = display.download(
+        {"alias": "paraformer-zh", "source_label": "huggingface", "repo_id": "funasr/paraformer-zh"}
+    )
+    assert summary == "Downloaded paraformer-zh via huggingface (funasr/paraformer-zh)"
 
 
 def test_table_aligns_wide_and_combining_characters():
@@ -75,6 +103,8 @@ def test_catalog_sections_filters_and_unchanged_rows(invoke, home):
         "aux_repos",
         "approx_size_mb",
         "min_vram_mb",
+        "alt_sources",
+        "cached_source",
         "installed",
         "cache_path",
         "size_bytes",

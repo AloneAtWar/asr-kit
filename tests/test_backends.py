@@ -48,7 +48,14 @@ def test_recipes_and_python_path(paths):
     assert (
         fun.cpu_packages
         == fun.cuda_packages
-        == ("torch", "torchaudio", "funasr>=1.1.0", "modelscope>=1.18.0", "soundfile")
+        == (
+            "torch",
+            "torchaudio",
+            "funasr>=1.1.0",
+            "modelscope>=1.18.0",
+            "soundfile",
+            "huggingface-hub",
+        )
     )
     assert (fast.import_name, fun.import_name) == ("faster_whisper", "funasr")
     expected = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
@@ -121,6 +128,7 @@ def test_only_torch_uses_dedicated_index(paths, installer, monkeypatch, uv, acce
         "funasr>=1.1.0",
         "modelscope>=1.18.0",
         "soundfile",
+        "huggingface-hub",
         "--index-url",
         mirror,
     ]

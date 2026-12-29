@@ -271,9 +271,20 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
             )
             return _Result(rows, summary)
         if args.action == "pull":
-            return _Result(
-                pull_model(args.model, paths=paths, config=config, mirror=mirror, logger=logger)
+            report = pull_model(
+                args.model, paths=paths, config=config, mirror=mirror, logger=logger
             )
+            # Human mode already reports each failure immediately as the next source starts.
+            warnings = (
+                [
+                    f"{attempt['source']} failed: {attempt['reason']}"
+                    for attempt in report["attempts"]
+                    if attempt["status"] == "failed"
+                ]
+                if args.json
+                else []
+            )
+            return _Result(report, warnings=warnings)
         if args.action == "rm":
             return _Result(remove_model(args.model, paths=paths, config=config))
         info = get_model_info(args.model, paths=paths, config=config)
@@ -290,6 +301,8 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
 
 
 def _human(command: str, data: Any) -> str:
+    if command == "models pull":
+        return display.download(data)
     if command == "backend list":
         return display.backends(data)
     if command == "route show":
@@ -353,7 +366,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     if machine:
         emit_json_envelope(False, command, error=error, next_action=error.suggested_action)
     else:
-        logger.error(str(error), code=error.code)
-        if error.suggested_action:
-            logger.info(error.suggested_action)
+        logger.error(display.error_details(error))
     return code

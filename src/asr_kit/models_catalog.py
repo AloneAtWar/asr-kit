@@ -11,15 +11,34 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from ._files import checked_subdir, directory_size
 from .backends import resolve_backend_runtime
-from .config import HomePaths, validate_mirror_url
+from .config import MODEL_MIRRORS, HomePaths, validate_mirror, validate_mirror_url
 from .errors import ConfigError, TransientError
-from .logging_utils import StderrLogger, scrub
+from .logging_utils import StderrLogger, extract_error_summary, scrub
 from .shell import run_cmd
 
 Source = Literal["huggingface", "modelscope"]
+_HF = "https://huggingface.co"
+_MIRROR = "https://hf-mirror.com"
+
+
+@dataclass(frozen=True)
+class ModelSource:
+    source: Source
+    repo_id: str
+    aux_repos: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DownloadCandidate:
+    label: str
+    source: Source
+    repo_id: str
+    aux_repos: tuple[str, ...]
+    endpoint: str | None
 
 
 @dataclass(frozen=True)
@@ -34,6 +53,7 @@ class ModelSpec:
     aux_repos: tuple[str, ...] = ()
     approx_size_mb: int = 0
     min_vram_mb: int = 0
+    alt_sources: tuple[ModelSource, ...] = ()
 
 
 _VAD = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"
@@ -81,6 +101,11 @@ BUILTIN_MODELS = (
         (_VAD, _PUNC),
         approx_size_mb=900,
         min_vram_mb=2000,
+        alt_sources=(
+            ModelSource(
+                "huggingface", "funasr/paraformer-zh", ("funasr/fsmn-vad", "funasr/ct-punc")
+            ),
+        ),
     ),
     ModelSpec(
         "sensevoice-small",
@@ -93,8 +118,62 @@ BUILTIN_MODELS = (
         (_VAD,),
         approx_size_mb=900,
         min_vram_mb=2000,
+        alt_sources=(
+            ModelSource("huggingface", "FunAudioLLM/SenseVoiceSmall", ("funasr/fsmn-vad",)),
+        ),
     ),
 )
+
+
+def all_model_sources(spec: ModelSpec) -> tuple[ModelSource, ...]:
+    return (ModelSource(spec.source, spec.repo_id, spec.aux_repos), *spec.alt_sources)
+
+
+def _normalized_endpoint(endpoint: str) -> str:
+    url = urlsplit(validate_mirror_url(endpoint))
+    host = url.netloc.lower()
+    host = host.removesuffix(":443" if url.scheme == "https" else ":80")
+    return url._replace(netloc=host, path=url.path.rstrip("/")).geturl()
+
+
+def download_candidates(spec: ModelSpec, *, mirror: str = "default") -> list[DownloadCandidate]:
+    """Choose whole repository sets. Only named preferences permit public fallback."""
+    validate_mirror(mirror)
+    sources = {s.source: s for s in all_model_sources(spec)}
+    hf, ms = sources.get("huggingface"), sources.get("modelscope")
+    if mirror not in MODEL_MIRRORS:
+        if hf is None:
+            raise ConfigError(
+                f"{spec.alias} has no Hugging Face repository for a custom mirror.",
+                code="INVALID_MIRROR",
+            )
+        return [DownloadCandidate("custom", hf.source, hf.repo_id, hf.aux_repos, mirror)]
+
+    candidates = []
+    if hf:
+        endpoints = [_HF, _MIRROR]
+        if mirror == "hf-mirror" or (mirror == "modelscope" and not ms):
+            endpoints.reverse()
+        elif not ms and (inherited := os.environ.get("HF_ENDPOINT")):
+            # A stale environment setting must not disable the public fallbacks.
+            try:
+                normalized = _normalized_endpoint(inherited)
+            except ConfigError:
+                pass
+            else:
+                endpoints.insert(0, normalized if normalized in endpoints else inherited)
+        for endpoint in dict.fromkeys(endpoints):
+            label = {_HF: "huggingface", _MIRROR: "hf-mirror"}.get(endpoint, "HF_ENDPOINT")
+            candidates.append(
+                DownloadCandidate(label, hf.source, hf.repo_id, hf.aux_repos, endpoint)
+            )
+    if ms:
+        primary = DownloadCandidate("modelscope", ms.source, ms.repo_id, ms.aux_repos, None)
+        if mirror in ("default", "modelscope"):
+            candidates.insert(0, primary)
+        else:
+            candidates.append(primary)
+    return candidates
 
 
 def model_cache_env(paths: HomePaths | None = None, *, mirror: str = "default") -> dict[str, str]:
@@ -110,10 +189,15 @@ def model_cache_env(paths: HomePaths | None = None, *, mirror: str = "default") 
     if mirror in {"default", "modelscope"}:
         if endpoint := os.environ.get("HF_ENDPOINT"):
             env["HF_ENDPOINT"] = endpoint
+    elif mirror in ("hf", "huggingface"):
+        env["HF_ENDPOINT"] = _HF
     elif mirror == "hf-mirror":
-        env["HF_ENDPOINT"] = "https://hf-mirror.com"
+        env["HF_ENDPOINT"] = _MIRROR
     else:
         env["HF_ENDPOINT"] = validate_mirror_url(mirror)
+    if "HF_ENDPOINT" in env:
+        # Hub staging mode otherwise overrides even an explicit private endpoint.
+        env["HUGGINGFACE_CO_STAGING"] = "0"
     return env
 
 
@@ -184,7 +268,8 @@ def resolve_model_spec(
         raise ConfigError("Invalid model alias definition.", code="INVALID_MODEL")
     else:
         for spec in BUILTIN_MODELS:
-            if any(key == alias.casefold() for alias in (spec.alias, spec.repo_id, *spec.aliases)):
+            names = (spec.alias, *spec.aliases, *(s.repo_id for s in all_model_sources(spec)))
+            if any(key == alias.casefold() for alias in names):
                 break
         else:
             if "/" not in name:
@@ -205,9 +290,14 @@ def _repo_paths(repo_id: str, source: str, paths: HomePaths) -> Iterator[Path]:
     if source == "huggingface":
         yield paths.models_dir / "huggingface" / "hub" / f"models--{org}--{repo}"
     elif source == "modelscope":
+        yield paths.models_dir / "modelscope" / "models" / f"{org}--{repo}"
         for root in _ms_roots(paths):
             # The older layouts overlap the newer ones. Never treat a layout root as a repo.
-            if (root.name, org.lower()) in {("modelscope", "hub"), ("hub", "models")}:
+            if (root.name, org.lower()) in {
+                ("modelscope", "hub"),
+                ("modelscope", "models"),
+                ("hub", "models"),
+            }:
                 continue
             yield root / org / repo
     else:
@@ -217,19 +307,46 @@ def _repo_paths(repo_id: str, source: str, paths: HomePaths) -> Iterator[Path]:
 def cached_repo_dir(repo_id: str, source: str, paths: HomePaths | None = None) -> Path | None:
     paths = paths or HomePaths()
     for path in _repo_paths(repo_id, source, paths):
-        if path.is_dir():
-            return checked_subdir(paths.models_dir, path)
+        if not path.is_dir():
+            continue
+        checked_subdir(paths.models_dir, path)
+        # Failed downloads can leave an empty snapshots/master or only a blobs directory.
+        snapshots = path / "snapshots"
+        if (snapshots.is_dir() or (path / "blobs").is_dir()) and not any(
+            p.is_file() and p.suffix != ".incomplete" for p in snapshots.glob("*/*")
+        ):
+            continue
+        return path
     return None
 
 
+def resolve_cached_source(
+    spec: ModelSpec, paths: HomePaths | None = None
+) -> tuple[ModelSource, Path, bool] | None:
+    """Prefer a complete set from one hub, retaining partial installs for inspection."""
+    paths = paths or HomePaths()
+    partial = None
+    for source in all_model_sources(spec):
+        cache = cached_repo_dir(source.repo_id, source.source, paths)
+        if cache is None:
+            continue
+        if all(cached_repo_dir(repo, source.source, paths) for repo in source.aux_repos):
+            return source, cache, True
+        if partial is None:
+            partial = (source, cache, False)
+    return partial
+
+
 def _model_info(spec: ModelSpec, paths: HomePaths) -> dict[str, Any]:
-    cache = cached_repo_dir(spec.repo_id, spec.source, paths)
+    resolved = resolve_cached_source(spec, paths)
+    cache = resolved[1] if resolved else None
     return {
         **asdict(spec),
         "installed": cache is not None,
+        "cached_source": resolved[0].source if resolved else None,
         "cache_path": str(cache) if cache else None,
         "size_bytes": directory_size(cache) if cache else 0,
-        "aux_installed": all(cached_repo_dir(repo, spec.source, paths) for repo in spec.aux_repos),
+        "aux_installed": resolved[2] if resolved else not spec.aux_repos,
     }
 
 
@@ -241,6 +358,11 @@ def _cached_repos(paths: HomePaths) -> Iterator[tuple[Source, str]]:
             yield "huggingface", f"{org}/{repo}"
     for root in _ms_roots(paths):
         for path in sorted(root.glob("*/*")):
+            if path.parent == paths.models_dir / "modelscope" / "models":
+                org, _, name = path.name.partition("--")
+                if path.is_dir() and _valid_component(org) and _valid_component(name):
+                    yield "modelscope", f"{org}/{name}"
+                continue
             if path.is_dir() and _valid_component(path.name) and _valid_component(path.parent.name):
                 repo = f"{path.parent.name}/{path.name}"
                 if path in _repo_paths(repo, "modelscope", paths):
@@ -252,7 +374,12 @@ def list_models(
 ) -> list[dict[str, Any]]:
     paths = paths or HomePaths()
     specs = list(BUILTIN_MODELS)
-    known = {(s.source, repo) for s in specs for repo in (s.repo_id, *s.aux_repos)}
+    known = {
+        (source.source, repo)
+        for spec in specs
+        for source in all_model_sources(spec)
+        for repo in (source.repo_id, *source.aux_repos)
+    }
     for source, repo in _cached_repos(paths):
         if (source, repo) not in known:
             specs.append(_custom_spec(repo, repo, None, {"source": source}))
@@ -281,17 +408,23 @@ def get_model_info(
 def remove_model(
     name: str, *, paths: HomePaths | None = None, config: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Remove only the primary repository. Auxiliary models can be shared."""
+    """Validate all primary cache paths before removing any. Keep shared auxiliaries."""
     paths = paths or HomePaths()
     spec = _local_spec(name, paths, config)
-    cache = cached_repo_dir(spec.repo_id, spec.source, paths)
-    if cache:
+    caches = [
+        checked_subdir(paths.models_dir, path)
+        for source in all_model_sources(spec)
+        for path in _repo_paths(source.repo_id, source.source, paths)
+        if path.is_dir()
+    ]
+    for cache in caches:
         shutil.rmtree(checked_subdir(paths.models_dir, cache))
     return {
         "alias": spec.alias,
         "repo_id": spec.repo_id,
-        "removed": cache is not None,
-        "cache_path": str(cache) if cache else None,
+        "removed": bool(caches),
+        "cache_path": str(caches[0]) if caches else None,
+        "cache_paths": [str(cache) for cache in caches],
     }
 
 
@@ -311,6 +444,49 @@ with open(sys.argv[2], "w", encoding="utf-8") as report:
 """
 
 
+def _download_candidate(python: Path, candidate: DownloadCandidate, paths: HomePaths) -> list[str]:
+    """Use a fresh process and report for each hub, including its auxiliary models."""
+    env = model_cache_env(paths, mirror=candidate.endpoint or "modelscope")
+    if candidate.label == "hf-mirror":
+        env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    if candidate.label == "custom":
+        env.update(
+            HF_HUB_DISABLE_XET="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_UPDATE_CHECK="1"
+        )
+    repos = [candidate.repo_id, *candidate.aux_repos]
+    # A native library may write directly to stdout. Close the report before
+    # launching the child so Windows permits the child to reopen it.
+    with NamedTemporaryFile(prefix="asr-kit-", suffix=".json", delete=False) as file:
+        report = Path(file.name)
+    try:
+        result = run_cmd(
+            [str(python), "-c", _DOWNLOAD, candidate.source, str(report), *repos],
+            env=env,
+            timeout_sec=3600,
+        )
+        if result.returncode:
+            raise TransientError(
+                f"Downloader exited with status {result.returncode}.",
+                details={"returncode": result.returncode, "stderr": result.stderr},
+            )
+        try:
+            downloaded = json.loads(report.read_bytes())["paths"]
+            if (
+                not isinstance(downloaded, list)
+                or len(downloaded) != len(repos)
+                or not all(isinstance(item, str) and item.strip() for item in downloaded)
+            ):
+                raise ValueError("Invalid download paths")
+            return downloaded
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise TransientError(
+                "Invalid download report.",
+                details={"returncode": result.returncode, "stderr": result.stderr},
+            ) from exc
+    finally:
+        report.unlink(missing_ok=True)
+
+
 def pull_model(
     name: str,
     *,
@@ -320,10 +496,9 @@ def pull_model(
     engine: str | None = None,
     logger: StderrLogger | None = None,
 ) -> dict[str, Any]:
-    """Pass repository IDs as arguments, never interpolated into Python code."""
     paths = paths or HomePaths()
     spec = resolve_model_spec(name, engine=engine, config=config)
-    env = model_cache_env(paths, mirror=mirror)
+    candidates = download_candidates(spec, mirror=mirror)
     runtime = resolve_backend_runtime(spec.engine, paths=paths)
     if runtime is None:
         raise ConfigError(
@@ -332,40 +507,60 @@ def pull_model(
             suggested_action=f"Run `asr-kit backend install {spec.engine}` first.",
         )
     if logger:
-        logger.info("Downloading model", repo_id=spec.repo_id, engine=spec.engine)
-    repos = [spec.repo_id, *spec.aux_repos]
-    # A native library may write directly to stdout. Close the report before
-    # launching the child so Windows permits the child to reopen it.
-    with NamedTemporaryFile(prefix="asr-kit-", suffix=".json", delete=False) as file:
-        report = Path(file.name)
-    try:
-        result = run_cmd(
-            [str(runtime.python_path), "-c", _DOWNLOAD, spec.source, str(report), *repos],
-            env=env,
-            timeout_sec=3600,
-        )
-        if result.returncode:
-            raise TransientError(
-                f"Download failed for {spec.repo_id}.",
-                code="MODEL_DOWNLOAD_FAILED",
-                details={"returncode": result.returncode, "stderr": scrub(result.stderr)[-2000:]},
+        logger.info(f"Downloading {spec.alias} via {candidates[0].label} ({candidates[0].repo_id})")
+    attempts: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates):
+        attempt: dict[str, Any] = {
+            "source": candidate.label,
+            "hub": candidate.source,
+            "repo_id": candidate.repo_id,
+            "endpoint": scrub(candidate.endpoint) if candidate.endpoint else None,
+        }
+        attempts.append(attempt)
+        try:
+            downloaded = _download_candidate(runtime.python_path, candidate, paths)
+        except TransientError as exc:
+            stderr = exc.details.get("stderr", "")
+            reason = extract_error_summary(stderr)
+            if not reason:
+                reason = extract_error_summary(str(exc))
+            elif exc.details.get("returncode") == 0:
+                reason = f"{exc} {reason}"[:240]
+            attempt.update(
+                status="failed",
+                returncode=exc.details.get("returncode"),
+                reason=reason,
+                stderr=scrub(stderr)[-1500:],
             )
-        downloaded = json.loads(report.read_bytes())["paths"]
-        if (
-            not isinstance(downloaded, list)
-            or len(downloaded) != len(repos)
-            or not all(isinstance(item, str) and item for item in downloaded)
-        ):
-            raise ValueError("Invalid download paths")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise TransientError("Invalid download report.", code="MODEL_DOWNLOAD_FAILED") from exc
-    finally:
-        report.unlink(missing_ok=True)
-    return {
-        "alias": spec.alias,
-        "repo_id": spec.repo_id,
-        "engine": spec.engine,
-        "source": spec.source,
-        "mirror": mirror,
-        "paths": downloaded,
-    }
+            if logger and index + 1 < len(candidates):
+                following = candidates[index + 1]
+                logger.warning(
+                    f"Source {candidate.label!r} failed ({reason}). "
+                    f"Trying fallback source {following.label!r} ({following.repo_id})..."
+                )
+            continue
+        attempt["status"] = "ok"
+        return {
+            "alias": spec.alias,
+            "repo_id": candidate.repo_id,
+            "engine": spec.engine,
+            "source": candidate.source,
+            "source_label": candidate.label,
+            "mirror": mirror,
+            "endpoint": candidate.endpoint,
+            "paths": downloaded,
+            "attempts": attempts,
+            "fallback_used": len(attempts) > 1,
+        }
+
+    reasons = "; ".join(f"{a['source']} ({a['reason']})" for a in attempts)
+    sources = f"all {len(attempts)} sources" if len(attempts) > 1 else "the selected source"
+    raise TransientError(
+        f"Failed to download {spec.alias} from {sources}: {reasons}.",
+        code="MODEL_DOWNLOAD_FAILED",
+        suggested_action=(
+            "Check network or proxy settings (e.g. direct vs TUN routing for modelscope.cn / "
+            "huggingface.co), retry later, or pass --mirror hf-mirror / --mirror <url>."
+        ),
+        details={"alias": spec.alias, "attempts": attempts},
+    )

@@ -5,6 +5,7 @@ import os
 import re
 import sys
 from contextlib import suppress
+from html import unescape
 from typing import Any, TextIO
 
 from .errors import ASRKitError
@@ -12,6 +13,7 @@ from .errors import ASRKitError
 _SECRET_ENV = ("OPENAI_API_KEY", "HF_TOKEN", "MODELSCOPE_API_TOKEN")
 _SECRET_NAME = r"(?:[\w-]+[_-])?(?:api[_-]?key|token|secret|password)"
 _BEARER = re.compile(r"""(?i)(\bBearer\s+)[^\s,;"']+""")
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/\s?#@]+@")
 _ASSIGNMENT = re.compile(
     rf"""(?i)(\b{_SECRET_NAME}["']?\s*[:=]\s*)"""
     r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)"""
@@ -37,7 +39,37 @@ def scrub(text: str) -> str:
     for value in sorted(filter(None, values), key=len, reverse=True):
         text = text.replace(value, "[redacted]")
     text = _BEARER.sub(r"\1[redacted]", text)
+    text = _URL_CREDENTIALS.sub(r"\1[redacted]@", text)
     return _ASSIGNMENT.sub(r"\1[redacted]", text)
+
+
+def extract_error_summary(stderr: str) -> str:
+    """Keep the final exception and an upstream HTML title, without traceback noise."""
+    text = re.sub(r"\x1b\[[0-9;]*[mK]", "", scrub(stderr))
+    title = re.search(r"(?is)<title\b[^>]*>(.*?)</title\s*>", text)
+    if title:
+        text = re.split(r"(?i)<!doctype\b|<html\b|<head\b|<title\b", text, maxsplit=1)[0]
+
+    def plain(value: str) -> str:
+        return " ".join(unescape(re.sub(r"<[^>]+>", " ", value)).split())
+
+    lines = [
+        line
+        for raw in text.splitlines()
+        if (line := plain(raw)) and not line.startswith(("Traceback ", 'File "', "File '"))
+    ]
+    exception = next(
+        (line for line in reversed(lines) if re.match(r"^[\w.]*(?:Error|Exception):", line)),
+        "",
+    )
+    summary = exception or (lines[-1] if lines else "")
+    if title:
+        reason = plain(title[1])
+        if not exception and not re.search(r"(?i)\b(?:HTTP\w*|[45]\d\d)\b", summary):
+            summary = ""
+        if reason and reason not in summary:
+            summary = f"{summary[:120]} {reason}".strip()
+    return scrub(summary)[:240]
 
 
 def scrub_fields(value: Any) -> Any:

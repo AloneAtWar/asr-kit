@@ -10,7 +10,7 @@ from typing import Any
 from .config import HomePaths, load_user_config, save_user_config, set_config_value
 from .engines import ASR_REGISTRY
 from .errors import ConfigError
-from .models_catalog import ModelSpec, cached_repo_dir, resolve_model_spec
+from .models_catalog import ModelSpec, all_model_sources, resolve_cached_source, resolve_model_spec
 from .router import _default_model, normalize_language
 
 
@@ -63,10 +63,8 @@ def save_settings(path: Path, changes: Mapping[str, Any]) -> None:
 
 
 def cached_model(spec: ModelSpec, paths: HomePaths) -> bool:
-    return all(
-        cached_repo_dir(repo, spec.source, paths) is not None
-        for repo in (spec.repo_id, *spec.aux_repos)
-    )
+    resolved = resolve_cached_source(spec, paths)
+    return resolved is not None and resolved[2]
 
 
 def model_routes(config: Mapping[str, Any]) -> dict[tuple[str, str], list[str]]:
@@ -83,7 +81,8 @@ def model_routes(config: Mapping[str, Any]) -> dict[tuple[str, str], list[str]]:
         except ConfigError:
             # A broken route should not prevent browsing replacement models.
             continue
-        tags.setdefault((spec.source, spec.repo_id), []).append(lang)
+        for source in all_model_sources(spec):
+            tags.setdefault((source.source, source.repo_id), []).append(lang)
     return tags
 
 

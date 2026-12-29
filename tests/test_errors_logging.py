@@ -12,7 +12,13 @@ from asr_kit.errors import (
     TransientError,
     UnsupportedFeatureError,
 )
-from asr_kit.logging_utils import StderrLogger, emit_json_envelope, ensure_utf8_stdio, scrub
+from asr_kit.logging_utils import (
+    StderrLogger,
+    emit_json_envelope,
+    ensure_utf8_stdio,
+    extract_error_summary,
+    scrub,
+)
 
 
 def test_structured_errors():
@@ -55,6 +61,7 @@ def test_scrub_environment_values(key, monkeypatch):
         "HF_TOKEN=abc.255",
         "MODELSCOPE_API_TOKEN=abc.255",
         "api-key: abc.255",
+        "https://user:abc.255@mirror.example/path",
     ],
 )
 def test_scrub_named_credentials(value):
@@ -62,6 +69,46 @@ def test_scrub_named_credentials(value):
     assert "[redacted]" in safe
     assert "abc.255" not in safe
     assert "with words" not in safe
+
+
+def test_extract_modelscope_gateway_summary():
+    stderr = """Traceback (most recent call last):
+  File "C:/sdk/hub.py", line 23, in download
+    raise ServerError(response)
+modelscope_hub.errors.ServerError: [E1002] [504] <html>
+  <head><title>504 Gateway Time-out</title></head>
+  <body><h1>Gateway Time-out</h1>Powered by Tengine</body>
+</html>"""
+    assert extract_error_summary(stderr) == (
+        "modelscope_hub.errors.ServerError: [E1002] [504] 504 Gateway Time-out"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        (
+            'Traceback (most recent call last):\n  File "a.py", line 3\nValueError: bad data',
+            "ValueError: bad data",
+        ),
+        ("<html><TITLE>\n503   Retry &amp; wait\n</TITLE></html>", "503 Retry & wait"),
+        ("Traceback (most recent call last):\n  File 'a.py', line 4", ""),
+        (" \n  connection   refused  \n", "connection refused"),
+        ("\x1b[31mHTTP 504\x1b[0m", "HTTP 504"),
+        ("ignored\nOSError: disk full\ncleanup log", "OSError: disk full"),
+        ("", ""),
+    ],
+)
+def test_extract_single_line_summary(stderr, expected):
+    assert extract_error_summary(stderr) == expected
+
+
+def test_summary_redacts_before_truncating(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "sensitive")
+    stderr = "RuntimeError: sensitive Bearer auth-value token=secret-data " + "x" * 500
+    summary = extract_error_summary(stderr)
+    assert len(summary) == 240 and summary.count("[redacted]") == 3
+    assert not any(value in summary for value in ("sensitive", "auth-value", "secret-data"))
 
 
 def test_envelope_is_one_utf8_line_and_logs_are_only_on_stderr(capsys):

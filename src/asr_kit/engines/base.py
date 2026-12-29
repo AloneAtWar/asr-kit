@@ -17,7 +17,14 @@ from ..gpu import acquire_gpu_lock, probe_nvidia_gpus, recommend_cuda_params
 from ..logging_utils import StderrLogger
 from ..media import probe_media_duration
 from ..models import TranscriptDoc
-from ..models_catalog import model_cache_env, resolve_model_spec
+from ..models_catalog import (
+    ModelSpec,
+    all_model_sources,
+    model_cache_env,
+    pull_model,
+    resolve_cached_source,
+    resolve_model_spec,
+)
 from ..workers.protocol import run_worker
 
 
@@ -96,6 +103,29 @@ class LocalEngine(ASREngine):
     def is_available(self) -> bool:
         return resolve_backend_runtime(self.name, paths=self.paths) is not None
 
+    def ensure_model_source(
+        self, spec: ModelSpec, mirror: str
+    ) -> tuple[str, str, tuple[str, ...], str | None]:
+        cached = resolve_cached_source(spec, self.paths)
+        if cached and cached[2]:
+            source = cached[0]
+            return source.source, source.repo_id, source.aux_repos, None
+
+        result = pull_model(
+            spec.alias,
+            paths=self.paths,
+            mirror=mirror,
+            config=self.config,
+            engine=self.name,
+            logger=self.logger,
+        )
+        source = next(
+            item
+            for item in all_model_sources(spec)
+            if item.source == result["source"] and item.repo_id == result["repo_id"]
+        )
+        return source.source, source.repo_id, source.aux_repos, result.get("endpoint")
+
     def _invoke(self, path: Path, options: TranscribeOptions, *, detect: bool) -> dict[str, Any]:
         runtime = resolve_backend_runtime(self.name, paths=self.paths)
         if runtime is None:
@@ -105,6 +135,14 @@ class LocalEngine(ASREngine):
             model = self.default_model
         spec = resolve_model_spec(model, engine=self.name, config=self.config)
         env = model_cache_env(self.paths, mirror=options.mirror)
+        source, repo_id, aux_repos, endpoint = self.ensure_model_source(spec, options.mirror)
+        if endpoint:
+            env["HF_ENDPOINT"] = endpoint
+        # Downloads are complete before the GPU lock. Skip SDK metadata requests in the worker.
+        if source == "huggingface":
+            env["HF_HUB_OFFLINE"] = "1"
+        else:
+            env["FUNASR_MODELSCOPE_LOCAL_ONLY"] = "1"
         device, index = options.device, options.device_index
         free = None
         if device != "cpu":
@@ -123,8 +161,10 @@ class LocalEngine(ASREngine):
             "action": "detect_language" if detect else "transcribe",
             "media_path": str(path),
             "model": spec.alias,
-            "repo_id": spec.repo_id,
-            "aux_repos": spec.aux_repos,
+            "source": source,
+            "hub": "hf" if source == "huggingface" else "ms",
+            "repo_id": repo_id,
+            "aux_repos": aux_repos,
             "device": device,
             "device_index": index,
             "compute_type": compute,
@@ -173,7 +213,7 @@ class LocalEngine(ASREngine):
             meta = reply.setdefault("runtime_meta", {})
             meta.update(runtime_mode=runtime.mode)
             meta.setdefault("model", spec.alias)
-            meta.setdefault("repo_id", spec.repo_id)
+            meta.setdefault("repo_id", repo_id)
             if (
                 reply.get("audio_duration_sec")
                 and meta.get("elapsed_sec") is not None
