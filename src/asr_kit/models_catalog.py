@@ -6,14 +6,17 @@ import json
 import os
 import re
 import shutil
+import stat
+from collections import Counter
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from ._files import checked_subdir, directory_size
+from ._files import checked_subdir, is_link, managed_cache_size, tree_files
 from .backends import resolve_backend_runtime
 from .config import MODEL_MIRRORS, HomePaths, validate_mirror, validate_mirror_url
 from .errors import ConfigError, TransientError
@@ -340,14 +343,29 @@ def resolve_cached_source(
 def _model_info(spec: ModelSpec, paths: HomePaths) -> dict[str, Any]:
     resolved = resolve_cached_source(spec, paths)
     cache = resolved[1] if resolved else None
+    auxiliary = []
+    if resolved:
+        source = resolved[0]
+        auxiliary = [
+            path
+            for repo in source.aux_repos
+            if (path := cached_repo_dir(repo, source.source, paths)) is not None
+        ]
     return {
         **asdict(spec),
         "installed": cache is not None,
         "cached_source": resolved[0].source if resolved else None,
         "cache_path": str(cache) if cache else None,
-        "size_bytes": directory_size(cache) if cache else 0,
+        "size_bytes": managed_cache_size([cache], root=paths.models_dir) if cache else 0,
+        "aux_size_bytes": managed_cache_size(auxiliary, root=paths.models_dir) if auxiliary else 0,
         "aux_installed": resolved[2] if resolved else not spec.aux_repos,
     }
+
+
+def total_models_cache_size(paths: HomePaths | None = None) -> int:
+    """Include auxiliary repositories and shared files, even outside catalog entries."""
+    root = (paths or HomePaths()).models_dir
+    return managed_cache_size([root], root=root) if root.is_dir() else 0
 
 
 def _cached_repos(paths: HomePaths) -> Iterator[tuple[Source, str]]:
@@ -405,6 +423,55 @@ def get_model_info(
     return _model_info(_local_spec(name, paths, config), paths)
 
 
+def _shared_blob(link: Path, blobs: Path) -> Path | None:
+    """Resolve snapshot → repo blob → shared blob chains without trusting link text."""
+    try:
+        target = link.resolve(strict=True)
+        if target.is_relative_to(blobs) and stat.S_ISREG(target.stat().st_mode):
+            return checked_subdir(blobs, target)
+    except FileNotFoundError:
+        pass  # Incomplete downloads can leave dangling links.
+    return None
+
+
+def _prune_blobs(blobs: Path, candidates: set[Path]) -> tuple[int, int]:
+    """Keep references from every remaining HF repository, including auxiliary models."""
+    try:
+        if blobs.resolve(strict=True) != blobs:
+            return 0, 0  # The shared root was redirected after the initial validation.
+        for repo in blobs.parent.iterdir():
+            if not repo.match("models--*"):
+                continue
+            for entry, info in tree_files(repo, strict=True):
+                if not is_link(info):
+                    continue
+                if entry.is_dir():
+                    # A linked directory could hide references. Never traverse it.
+                    return 0, 0
+                if target := _shared_blob(entry, blobs):
+                    candidates.discard(target)
+    except (OSError, RuntimeError, ConfigError):
+        # An incomplete scan cannot prove that any blob is unreferenced.
+        return 0, 0
+
+    pruned = reclaimed = 0
+    for blob in candidates:
+        with suppress(OSError, RuntimeError):
+            # Candidates were canonical when collected. Reject any new redirection.
+            if blob.resolve(strict=True) != blob:
+                continue
+            info = blob.lstat()
+            if is_link(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            blob.unlink()
+            pruned += 1
+            if info.st_nlink == 1:
+                reclaimed += info.st_size
+            if blob.parent.parent == blobs and len(blob.parent.name) == 2:
+                blob.parent.rmdir()  # Succeeds only for an empty fanout directory.
+    return pruned, reclaimed
+
+
 def remove_model(
     name: str, *, paths: HomePaths | None = None, config: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -417,14 +484,38 @@ def remove_model(
         for path in _repo_paths(source.repo_id, source.source, paths)
         if path.is_dir()
     ]
+    hub = paths.models_dir / "huggingface" / "hub"
+    blobs = None
+    if any(cache.parent == hub for cache in caches) and (hub / "blobs").is_dir():
+        blobs = checked_subdir(paths.models_dir, hub / "blobs").resolve()
+    candidates: set[Path] = set()
+    reclaimed = pruned = 0
+    links: Counter[tuple[int, int]] = Counter()
+    for cache in caches:
+        for entry, info in tree_files(cache):
+            if not is_link(info):
+                # Only the last hard link to a regular file reclaims its bytes.
+                key = (info.st_dev, info.st_ino)
+                links[key] += 1
+                if links[key] == info.st_nlink:
+                    reclaimed += info.st_size
+            elif blobs is not None and cache.parent == hub:
+                with suppress(OSError, RuntimeError, ConfigError):
+                    if target := _shared_blob(entry, blobs):
+                        candidates.add(target)
     for cache in caches:
         shutil.rmtree(checked_subdir(paths.models_dir, cache))
+    if candidates and blobs is not None and blobs.is_dir():
+        pruned, blob_bytes = _prune_blobs(blobs, candidates)
+        reclaimed += blob_bytes
     return {
         "alias": spec.alias,
         "repo_id": spec.repo_id,
         "removed": bool(caches),
         "cache_path": str(caches[0]) if caches else None,
         "cache_paths": [str(cache) for cache in caches],
+        "pruned_blobs": pruned,
+        "reclaimed_bytes": reclaimed,
     }
 
 

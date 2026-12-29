@@ -231,15 +231,27 @@ def perform_update(
         )
         if cached["from_cache"]:
             status = {**cached, "enabled": status["enabled"]}
-    method = detect_install_method()
-    plan = {**status, **method, "executed": False}
-    if not yes:
-        return plan
-    if method["method"] == "editable":
-        return {**plan, "reason": "editable_install"}
-    if status["update_available"] and method["argv"]:
-        result = run_cmd(method["argv"], timeout_sec=600)
-        plan.update(executed=True, returncode=result.returncode)
+    plan = {**status, **detect_install_method(), "executed": False}
+    return apply_update_plan(plan) if yes else plan
+
+
+def can_apply_update(plan: Mapping[str, Any]) -> bool:
+    return bool(
+        plan.get("update_available")
+        and plan.get("method") != "editable"
+        and plan.get("argv")
+        and not plan.get("executed")
+    )
+
+
+def apply_update_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Run exactly the previewed installer command without checking for releases again."""
+    receipt = dict(plan)
+    if plan["method"] == "editable":
+        receipt["reason"] = "editable_install"
+    elif can_apply_update(plan):
+        result = run_cmd(plan["argv"], timeout_sec=600)
+        receipt.update(executed=True, returncode=result.returncode)
         if result.returncode:
-            plan["stderr"] = scrub(result.stderr)[-2000:]
-    return plan
+            receipt["stderr"] = scrub(result.stderr)[-2000:]
+    return receipt

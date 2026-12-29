@@ -46,7 +46,14 @@ from .routing_config import (
     save_settings,
 )
 from .setup_wizard import plan_setup
-from .updater import check_for_update, detect_install_method, envelope_update_notice, perform_update
+from .updater import (
+    apply_update_plan,
+    can_apply_update,
+    check_for_update,
+    detect_install_method,
+    envelope_update_notice,
+    perform_update,
+)
 
 
 @dataclass
@@ -217,6 +224,41 @@ def _setup(
     return result
 
 
+def _confirm_update() -> bool:
+    try:
+        while True:
+            answer = input("Upgrade now? [Y/n] ").strip().lower()
+            if answer in ("", "y", "yes"):
+                return True
+            if answer in ("n", "no"):
+                return False
+            print("Please enter y or n.")
+    except (KeyboardInterrupt, EOFError) as exc:
+        raise ConfigError("Update cancelled.", code="UPDATE_CANCELLED") from exc
+
+
+def _update(args: argparse.Namespace, config: dict[str, Any], paths: HomePaths) -> _Result:
+    allow_network = not args.no_update_check
+    if args.check:
+        return _Result(
+            check_for_update(config, paths=paths, force=args.force, allow_network=allow_network)
+        )
+    plan = perform_update(config, paths=paths, yes=args.yes, allow_network=allow_network)
+    summary = None
+    if not args.yes and can_apply_update(plan):
+        action = "Run asr-kit update --yes to apply this upgrade."
+        if args.json or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return _Result(plan, next_action=action)
+        print(scrub(display.update(plan)))
+        if not _confirm_update():
+            return _Result(plan, "Upgrade skipped.", next_action=action)
+        plan = apply_update_plan(plan)
+        summary = "Upgrade completed."
+    if plan.get("returncode"):
+        raise ConfigError("Upgrade command failed.", code="UPDATE_FAILED", details=plan)
+    return _Result(plan, summary)
+
+
 def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
     paths = HomePaths()
     if args.command == "config" and args.action != "show":
@@ -289,15 +331,7 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
             return _Result(remove_model(args.model, paths=paths, config=config))
         info = get_model_info(args.model, paths=paths, config=config)
         return _Result(info, None if args.json else display.model_info(info, config))
-    allow_network = not args.no_update_check
-    if args.check:
-        return _Result(
-            check_for_update(config, paths=paths, force=args.force, allow_network=allow_network)
-        )
-    plan = perform_update(config, paths=paths, yes=args.yes, allow_network=allow_network)
-    if plan.get("returncode"):
-        raise ConfigError("Upgrade command failed.", code="UPDATE_FAILED", details=plan)
-    return _Result(plan)
+    return _update(args, config, paths)
 
 
 def _human(command: str, data: Any) -> str:

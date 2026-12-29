@@ -195,7 +195,7 @@ for accepted arguments.
 | `backend uninstall NAME` | Remove a managed local environment. |
 | `models list` | Show installed models, available downloads and active language routes. Choose either `--installed` or `--available`, optionally with `--engine NAME`. |
 | `models info MODEL`, `models pull MODEL` | Inspect a cache entry or fetch the primary and auxiliary repositories. Pull accepts `--mirror ENDPOINT`. |
-| `models rm MODEL` | Remove cached copies of the primary model from all hubs. Shared auxiliary repositories remain. |
+| `models rm MODEL` | Remove primary copies from all hubs and prune their unreferenced Hugging Face blobs. Auxiliary repositories remain. |
 | `route show` | Inspect effective rules, backend and cache status, fallback order and LID clip length. |
 | `route set LANG MODEL [--engine NAME]` | Set a language or default route. Local models infer their engine. |
 | `route rm LANG`, `route reset` | Clear a language override or reset the routing section. |
@@ -203,8 +203,9 @@ for accepted arguments.
 | `doctor [--no-network]` | Show versions, paths, hardware, tools, GPU locks, backends, cache totals, routes, issues and release status. |
 | `config show`, `config path` | Inspect effective settings or the selected file. |
 | `config set KEY VALUE`, `config reset [KEY]` | Write one dotted key, remove an override or reset the whole selected file. |
-| `update [--check] [--force]` | Display an upgrade plan or check a release. `--force` bypasses cached release data. |
-| `update --yes` | Apply an available update using the detected installer. |
+| `update` | Preview the upgrade and ask for confirmation in an interactive terminal. Redirected input or output and `--json` give a preview only. |
+| `update --check [--force]` | Check the latest stable release without prompting or upgrading. `--force` bypasses cached release data. |
+| `update --yes` | Apply an available update using the detected installer without prompting. |
 | `setup [--yes]` | Configure local backends with `--backends CSV`, `--auto`, `--cpu`, `--cuda`, `--mirror ENDPOINT`, `--zh-model MODEL`, `--default-model MODEL`, `--local-only` and `--pull-models`. |
 
 ### Transcription flags
@@ -227,6 +228,12 @@ time. Use a unique output directory or stem for concurrent jobs on the same medi
 `ASR_KIT_HOME` overrides the storage root. Defaults are `%LOCALAPPDATA%\asr-kit`
 on Windows or `$XDG_DATA_HOME/asr-kit` on POSIX, falling back to `~/.asr-kit`.
 The root contains `envs/`, `models/`, `locks/` and `cache/update.json`.
+
+`models list` counts each file once per primary model, including linked weights.
+`models info MODEL` reports the auxiliary size separately. Use `doctor` for the
+total across the entire cache, counting files shared across repositories once.
+`models rm MODEL --json` reports `reclaimed_bytes` and the number of shared
+blobs pruned in `pruned_blobs`. Blobs still used by another repository stay on disk.
 
 Settings merge in increasing precedence from defaults, the first user file found
 (`config.yaml`, `config.yml`, `config.json`), an explicit `--config` file,
@@ -373,10 +380,17 @@ that invocation, including a forced check or upgrade.
 
 When a transcribe or doctor envelope includes `update_available`, finish the
 requested work and tell the user the `current` and `latest` versions. Offer
-`release_url` and `upgrade_cmd`. Ask before upgrading. `asr-kit update --check
---force` refreshes the status. `asr-kit update` previews the command. Only
-`asr-kit update --yes` executes it, and only for an available release. If a
-refresh fails, the upgrade can still use a cached release within its TTL.
+`release_url` and `upgrade_cmd`. Ask before upgrading.
+
+- `asr-kit update` shows the installer command. When both input and output are
+  terminals and an upgrade can run, it asks `Upgrade now? [Y/n]`. Press Enter
+  or type `y` to run the displayed command. Type `n` to leave it for later.
+- `asr-kit update --json` is a dry run. Redirecting either input or output also
+  skips the prompt. A runnable preview includes the next step in `next_action`.
+- `asr-kit update --yes` applies an available upgrade without a prompt, including
+  with `--json`. If a refresh fails, it can use a cached release within its TTL.
+- `asr-kit update --check` reports status only. Add `--force` to refresh it.
+
 The updater recognizes uv tool, pipx, pip and editable installs. For pip installs
 from Git over HTTP or HTTPS, the upgrade uses the original repository.
 Editable checkouts remain under the developer's control.

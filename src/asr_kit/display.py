@@ -149,6 +149,8 @@ def model_info(row: Row, config: Row) -> str:
         row,
     )
     auxiliary = "\n".join(f"                 {repo}" for repo in source["aux_repos"])
+    if row.get("aux_size_bytes", 0) > 0:
+        auxiliary += f"\nAuxiliary size   {format_bytes(row['aux_size_bytes'])}"
     return "\n".join(
         [
             f"{row['alias']}  ·  {row['description']}",

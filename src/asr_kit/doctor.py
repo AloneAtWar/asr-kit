@@ -9,7 +9,7 @@ from .backends import list_backends
 from .config import DEFAULT_CONFIG, HomePaths
 from .gpu import probe_gpu_locks, probe_hardware
 from .media import find_ffmpeg, find_ffprobe
-from .models_catalog import list_models
+from .models_catalog import list_models, total_models_cache_size
 from .updater import check_for_update, update_notice
 
 
@@ -53,7 +53,7 @@ def run_doctor(
         "models": {
             "installed_count": len(models),
             "installed_aliases": [model["alias"] for model in models],
-            "total_size_bytes": sum(model["size_bytes"] for model in models),
+            "total_size_bytes": total_models_cache_size(paths),
         },
         "routing": {key: routing[key] for key in ("by_language", "fallback_chain")},
         "issues": issues,

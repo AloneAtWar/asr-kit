@@ -327,6 +327,24 @@ def test_upgrade_plan_and_execution(monkeypatch, paths):
     run.assert_called_once()
 
 
+def test_apply_exact_preview_once_without_rechecking(monkeypatch, paths):
+    check = Mock(return_value={"update_available": True, "latest": "0.2.0"})
+    detect = Mock(return_value={"method": "pipx", "argv": ["pipx", "upgrade", "asr-kit"]})
+    run = Mock(return_value=CmdResult(0, "", "", []))
+    monkeypatch.setattr(updater, "check_for_update", check)
+    monkeypatch.setattr(updater, "detect_install_method", detect)
+    monkeypatch.setattr(updater, "run_cmd", run)
+    plan = updater.perform_update({}, paths=paths)
+    receipt = updater.apply_update_plan(plan)
+    assert not plan["executed"] and receipt == {**plan, "executed": True, "returncode": 0}
+    assert updater.apply_update_plan(receipt) == receipt
+    assert not updater.apply_update_plan({**plan, "method": "editable"})["executed"]
+    assert not updater.apply_update_plan({**plan, "argv": None})["executed"]
+    check.assert_called_once_with({}, paths=paths, force=True, allow_network=True)
+    detect.assert_called_once_with()
+    run.assert_called_once_with(plan["argv"], timeout_sec=600)
+
+
 @pytest.mark.parametrize("elapsed", [0.5, 0.8, 0.9])
 def test_fallback_uses_only_remaining_budget(monkeypatch, paths, elapsed):
     clock = Mock(return_value=0.0)

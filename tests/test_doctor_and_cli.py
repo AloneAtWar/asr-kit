@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -34,9 +35,11 @@ def test_doctor_compact_report_and_notice(monkeypatch, home, invoke):
     monkeypatch.setattr(doctor, "find_ffmpeg", lambda: None)
     monkeypatch.setattr(doctor, "find_ffprobe", lambda: None)
     monkeypatch.setattr(doctor, "list_backends", lambda **kwargs: [{"installed": False}])
-    monkeypatch.setattr(
-        doctor, "list_models", lambda **kwargs: [{"alias": "tiny", "size_bytes": 32}]
-    )
+    cache = home.models_dir / "huggingface" / "hub"
+    tiny = cache / "models--Systran--faster-whisper-tiny"
+    tiny.mkdir(parents=True)
+    (tiny / "weights").write_bytes(b"x" * 12)
+    (cache / "extra").write_bytes(b"x" * 20)
     monkeypatch.setattr(
         doctor, "probe_gpu_locks", lambda path: {"locked": True, "stale_locks": [{}]}
     )
@@ -490,6 +493,115 @@ def test_manual_update_and_explicit_network_opt_out(invoke, monkeypatch):
     assert invoke("update", "--yes", "--json")["data"]["executed"]
     assert fetch.call_count == 2
     run.assert_called_once_with(["mock-upgrade"], timeout_sec=600)
+
+
+UPDATE_ACTION = "Run asr-kit update --yes to apply this upgrade."
+
+
+@pytest.fixture
+def upgrade(monkeypatch):
+    command = "uv tool upgrade asr-kit"
+    state = SimpleNamespace(
+        prompt=Mock(side_effect=AssertionError("unexpected prompt")),
+        fetch=Mock(return_value={"tag_name": "v0.2.0"}),
+        method={"method": "uv-tool", "argv": command.split(), "command": command},
+        apply=Mock(wraps=updater.apply_update_plan),
+        run=Mock(return_value=CmdResult(0, "", "", [])),
+    )
+    streams = SimpleNamespace(stdin=Mock(), stdout=Mock())
+    streams.stdin.isatty.return_value = streams.stdout.isatty.return_value = True
+    monkeypatch.setattr(cli, "sys", streams)
+    monkeypatch.setattr("builtins.input", state.prompt)
+    monkeypatch.setattr(updater, "_fetch_release", state.fetch)
+    monkeypatch.setattr(updater, "detect_install_method", lambda: state.method)
+    monkeypatch.setattr(updater, "run_cmd", state.run)
+    monkeypatch.setattr(cli, "apply_update_plan", state.apply)
+    return state
+
+
+@pytest.mark.parametrize("answer", ["", "y", " YES "])
+def test_interactive_update_accepts_exact_preview(invoke, upgrade, answer):
+    upgrade.prompt.side_effect = [answer]
+    output = invoke("update").out
+    upgrade.prompt.assert_called_once_with("Upgrade now? [Y/n] ")
+    assert output.count("Update available") == 1 and output.count("uv tool upgrade asr-kit") == 1
+    assert output.index("Update available") < output.index("Upgrade completed")
+    assert UPDATE_ACTION not in output
+    upgrade.fetch.assert_called_once()
+    upgrade.apply.assert_called_once()
+    assert not upgrade.apply.call_args.args[0]["executed"]
+    upgrade.run.assert_called_once_with(upgrade.method["argv"], timeout_sec=600)
+
+
+@pytest.mark.parametrize("answer", ["n", " NO "])
+def test_interactive_update_decline(invoke, upgrade, answer):
+    upgrade.prompt.side_effect = ["maybe", answer]
+    output = invoke("update").out
+    assert upgrade.prompt.call_count == 2
+    assert output.count("Update available") == 1 and "Upgrade skipped" in output
+    assert output.count(UPDATE_ACTION) == 1
+    upgrade.fetch.assert_called_once()
+    upgrade.run.assert_not_called()
+    upgrade.apply.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, EOFError])
+def test_interactive_update_cancelled(invoke, upgrade, interrupt):
+    upgrade.prompt.side_effect = interrupt
+    output = invoke("update", code=2)
+    assert "Update cancelled. (UPDATE_CANCELLED)" in output.err
+    assert "Traceback" not in output.err and "Upgrade completed" not in output.out
+    upgrade.run.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["editable", "no-command", "up-to-date"])
+def test_update_no_runnable_upgrade(invoke, upgrade, mode):
+    if mode == "editable":
+        upgrade.method.update(method="editable", command="Sync manually.", argv=None)
+    elif mode == "no-command":
+        upgrade.method["argv"] = None
+    else:
+        upgrade.fetch.return_value = {"tag_name": "v" + __version__}
+    assert UPDATE_ACTION not in invoke("update").out
+    assert "next_action" not in invoke("update", "--json")
+    upgrade.prompt.assert_not_called()
+    upgrade.run.assert_not_called()
+
+
+@pytest.mark.parametrize("redirected", ["stdin", "stdout", "both"])
+def test_update_redirected_streams_are_previews(invoke, upgrade, redirected):
+    cli.sys.stdin.isatty.return_value = redirected == "stdout"
+    cli.sys.stdout.isatty.return_value = redirected == "stdin"
+    output = invoke("update").out
+    assert "Update available" in output and UPDATE_ACTION in output
+    upgrade.prompt.assert_not_called()
+    upgrade.run.assert_not_called()
+
+
+def test_update_json_and_explicit_modes_never_prompt_in_tty(invoke, upgrade):
+    preview = invoke("--json", "update")
+    assert preview["next_action"] == UPDATE_ACTION and not preview["data"]["executed"]
+    assert "Update available" in invoke("update", "--check", "--force").out
+    status = invoke("update", "--check", "--force", "--json")
+    assert status["data"]["update_available"] and "next_action" not in status
+    upgrade.run.assert_not_called()
+    assert "Upgrade completed" in invoke("update", "--yes").out
+    result = invoke("update", "--yes", "--json")
+    assert result["data"]["executed"] and "next_action" not in result
+    assert upgrade.run.call_count == 2
+    upgrade.prompt.assert_not_called()
+
+
+def test_update_failure_after_confirmation_or_yes(invoke, upgrade):
+    upgrade.prompt.side_effect = ["y"]
+    upgrade.run.return_value = CmdResult(1, "", "Failed: password=secret", [])
+    failure = invoke("update", code=2)
+    assert "UPDATE_FAILED" in failure.err and "Upgrade completed" not in failure.out
+    assert "secret" not in failure.err
+    error = invoke("update", "--yes", "--json", code=2)["error"]
+    assert error["code"] == "UPDATE_FAILED" and error["details"]["returncode"] == 1
+    assert "secret" not in error["details"]["stderr"]
+    upgrade.prompt.assert_called_once()
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])

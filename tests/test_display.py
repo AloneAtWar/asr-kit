@@ -108,6 +108,7 @@ def test_catalog_sections_filters_and_unchanged_rows(invoke, home):
         "installed",
         "cache_path",
         "size_bytes",
+        "aux_size_bytes",
         "aux_installed",
     }
     error = invoke("models", "list", "--installed", "--available", "--json", code=2)
@@ -119,7 +120,10 @@ def test_auxiliary_status_and_model_info(invoke, home):
     (cache / "SenseVoiceSmall").mkdir(parents=True)
     invoke("route", "set", "zh", "sensevoice-small")
     assert "missing" in invoke("models", "list", "--installed").out
-    (cache / "speech_fsmn_vad_zh-cn-16k-common-pytorch").mkdir()
+    assert "Auxiliary size" not in invoke("models", "info", "SenseVoiceSmall").out
+    vad = cache / "speech_fsmn_vad_zh-cn-16k-common-pytorch"
+    vad.mkdir()
+    (vad / "weights.bin").write_bytes(b"x" * 1024)
     assert "ready" in invoke("models", "list", "--installed").out
     summary = invoke("models", "info", "SenseVoiceSmall").out
     for text in (
@@ -133,11 +137,13 @@ def test_auxiliary_status_and_model_info(invoke, home):
         "Cache path",
         "Disk size",
         "Auxiliary repos",
+        "Auxiliary size   1 KB",
         "Routes",
         "ready",
     ):
         assert text in summary
-    assert invoke("models", "info", "SenseVoiceSmall", "--json")["data"]["aux_installed"]
+    info = invoke("models", "info", "SenseVoiceSmall", "--json")["data"]
+    assert info["aux_installed"] and info["aux_size_bytes"] == 1024
 
 
 def test_backend_status_and_diagnostics(invoke, home, monkeypatch):
@@ -236,7 +242,8 @@ def test_update_plan_and_check(invoke, monkeypatch, available):
         "update_available": available,
         "from_cache": True,
     }
-    method = {"method": "uv-tool", "command": "uv tool upgrade asr-kit"}
+    command = "uv tool upgrade asr-kit"
+    method = {"method": "uv-tool", "command": command, "argv": command.split()}
     detector = Mock(return_value=method)
     monkeypatch.setattr(cli, "detect_install_method", detector)
     monkeypatch.setattr(cli, "check_for_update", Mock(return_value=status))
@@ -248,6 +255,7 @@ def test_update_plan_and_check(invoke, monkeypatch, available):
         assert "Current 0.1.0" in output and f"Latest {status['latest']}" in output
         assert ("Update available" if available else "Up to date") in output
         assert "uv-tool" in output and "uv tool upgrade asr-kit" in output
+        assert ("Run asr-kit update --yes" in output) == (available and not args)
 
 
 @pytest.mark.parametrize(

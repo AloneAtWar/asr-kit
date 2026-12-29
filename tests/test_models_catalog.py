@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -6,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from asr_kit import models_catalog as catalog
+from asr_kit._files import directory_size, managed_cache_size
 from asr_kit.backends import BackendRuntime
 from asr_kit.config import HomePaths
 from asr_kit.errors import ConfigError, TransientError
@@ -212,6 +214,170 @@ def _hf_cache(paths, repo):
     return _cache(paths.models_dir / "huggingface" / "hub" / ("models--" + repo.replace("/", "--")))
 
 
+def _link(path, target, *, directory=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.symlink_to(os.path.relpath(target, path.parent), target_is_directory=directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("This Windows account cannot create symbolic links")
+        raise
+
+
+def _blob(hub, name, content):
+    blob = hub / "blobs" / name[:2] / name
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(content)
+    return blob
+
+
+def _link_weights(hub, repo, blob):
+    cache = hub / ("models--" + repo.replace("/", "--"))
+    local = cache / "blobs" / blob.name
+    _link(local, blob)
+    _link(cache / "snapshots" / "rev" / "model.bin", local)
+    return cache
+
+
+def test_shared_weights_count_once_and_ignore_unsafe_links(paths):
+    assert catalog.total_models_cache_size(paths) == 0
+    assert managed_cache_size([paths.models_dir], root=paths.models_dir) == 0
+    hub = paths.models_dir / "huggingface" / "hub"
+    blob = _blob(hub, "b5abcdef", b"x" * 4096)
+    spec = catalog.resolve_model_spec("large-v3-turbo-ct2")
+    cache = _link_weights(hub, spec.repo_id, blob)
+    (cache / "config.json").write_bytes(b"{}")
+    (cache / "config-copy").hardlink_to(cache / "config.json")
+    outside = paths.root / "external"
+    outside.write_bytes(b"outside")
+    _link(cache / "escape", outside)
+    _link(cache / "broken", hub / "missing")
+    _link(cache / "cycle", cache / "cycle")
+    _link(cache / "loop", cache, directory=True)
+    _link(cache / "other-dir", hub, directory=True)
+    (hub / "other-file").write_bytes(b"abc")
+    assert directory_size(cache) == 4  # The general scanner skips all links.
+    assert directory_size(cache / "loop") == 0
+    assert managed_cache_size([cache, cache], root=paths.models_dir) == 4098
+    assert catalog.get_model_info(spec.alias, paths=paths)["size_bytes"] == 4098
+    assert catalog.list_models(paths=paths, installed_only=True)[0]["size_bytes"] == 4098
+    assert catalog.total_models_cache_size(paths) == 4101
+
+
+def test_auxiliary_and_total_sizes_deduplicate_across_repos(paths):
+    hub = paths.models_dir / "huggingface" / "hub"
+    weights = _blob(hub, "ab123", b"model")
+    shared = _blob(hub, "cd234", b"aux")
+    _link_weights(hub, "funasr/paraformer-zh", weights)
+    _link_weights(hub, "funasr/fsmn-vad", shared)
+    partial = catalog.get_model_info("paraformer-zh", paths=paths)
+    assert not partial["aux_installed"] and partial["aux_size_bytes"] == 3
+    punc = _link_weights(hub, "funasr/ct-punc", shared)
+    (punc / "config.json").write_bytes(b"{}")
+    _link_weights(hub, "FunAudioLLM/SenseVoiceSmall", weights)
+    para, sense = catalog.list_models(paths=paths, installed_only=True)
+    assert para["size_bytes"] == sense["size_bytes"] == 5
+    assert para["aux_installed"] and para["aux_size_bytes"] == 5
+    assert sense["aux_size_bytes"] == 3
+    assert catalog.total_models_cache_size(paths) == 10
+
+
+def test_removal_prunes_only_own_orphaned_shared_blobs(paths):
+    hub = paths.models_dir / "huggingface" / "hub"
+    unique = _blob(hub, "aa123", b"unique")
+    shared = _blob(hub, "bb123", b"common")
+    auxiliary = _blob(hub, "cc123", b"aux")
+    unrelated = _blob(hub, "bb456", b"unrelated")
+    cache = _link_weights(hub, "Systran/faster-whisper-base", unique)
+    (cache / "config.json").write_bytes(b"{}")
+    (cache / "config-copy").hardlink_to(cache / "config.json")
+    _link(cache / "blobs" / "shared", shared)
+    _link(cache / "blobs" / "aux", auxiliary)
+    other = _link_weights(hub, "Systran/faster-whisper-tiny", shared)
+    _link_weights(hub, "funasr/fsmn-vad", auxiliary)
+    before = catalog.total_models_cache_size(paths)
+    result = catalog.remove_model("base", paths=paths)
+    assert result["removed"] and not cache.exists() and not unique.parent.exists()
+    assert result["pruned_blobs"] == 1 and result["reclaimed_bytes"] == 8
+    assert before - catalog.total_models_cache_size(paths) == result["reclaimed_bytes"]
+    assert (other / "snapshots" / "rev" / "model.bin").read_bytes() == b"common"
+    assert auxiliary.exists() and unrelated.exists()
+    result = catalog.remove_model("tiny", paths=paths)
+    assert result["pruned_blobs"] == 1 and result["reclaimed_bytes"] == 6
+    assert not shared.exists() and unrelated.exists() and auxiliary.exists()
+    missing = catalog.remove_model("tiny", paths=paths)
+    assert missing["pruned_blobs"] == missing["reclaimed_bytes"] == 0
+
+
+def test_removal_never_follows_links_outside_shared_blobs(paths):
+    hub = paths.models_dir / "huggingface" / "hub"
+    cache = _hf_cache(paths, "Systran/faster-whisper-tiny")
+    outside = _cache(paths.root / "external")
+    _link(hub / "blobs" / "aa", outside, directory=True)
+    _link(cache / "external", hub / "blobs" / "aa" / "weights.bin")
+    other = hub / "other"
+    other.write_bytes(b"keep")
+    _link(cache / "other", other)
+    _link(cache / "missing", hub / "blobs" / "missing")
+    result = catalog.remove_model("tiny", paths=paths)
+    assert result["pruned_blobs"] == 0 and result["reclaimed_bytes"] == 8
+    assert other.read_bytes() == b"keep" and (outside / "weights.bin").exists()
+
+
+def test_redirected_shared_root_aborts_before_removal(paths):
+    hub = paths.models_dir / "huggingface" / "hub"
+    outside = _cache(paths.root / "external")
+    _link(hub / "blobs", outside, directory=True)
+    cache = _link_weights(hub, "Systran/faster-whisper-tiny", hub / "blobs" / "weights.bin")
+    with pytest.raises(ConfigError, match="Unsafe managed directory"):
+        catalog.remove_model("tiny", paths=paths)
+    assert cache.exists() and (outside / "weights.bin").exists()
+
+
+@pytest.mark.parametrize("redirect", ["blobs", "fanout"])
+def test_revalidate_shared_blob_containment_after_repo_removal(paths, monkeypatch, redirect):
+    hub = paths.models_dir / "huggingface" / "hub"
+    blob = _blob(hub, "aa123", b"original")
+    cache = _link_weights(hub, "Systran/faster-whisper-tiny", blob)
+    outside = paths.root / "external"
+    other = _blob(outside, "aa123", b"keep")
+    prune = catalog._prune_blobs
+
+    def redirect_before_prune(blobs, candidates):
+        assert not cache.exists() and candidates == {blob}
+        blob.unlink()
+        blob.parent.rmdir()
+        if redirect == "blobs":
+            blobs.rmdir()
+            _link(blobs, outside / "blobs", directory=True)
+        else:
+            _link(blob.parent, other.parent, directory=True)
+        return prune(blobs, candidates)
+
+    monkeypatch.setattr(catalog, "_prune_blobs", redirect_before_prune)
+    result = catalog.remove_model("tiny", paths=paths)
+    assert result["pruned_blobs"] == result["reclaimed_bytes"] == 0
+    assert other.read_bytes() == b"keep"
+
+
+def test_no_pruning_on_incomplete_reference_scan(paths, monkeypatch):
+    hub = paths.models_dir / "huggingface" / "hub"
+    blob = _blob(hub, "aa123", b"keep")
+    cache = _link_weights(hub, "Systran/faster-whisper-tiny", blob)
+    other = _link_weights(hub, "another/model", blob)
+    iterdir = Path.iterdir
+
+    def unreadable(path):
+        if path == other:
+            raise PermissionError
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable)
+    result = catalog.remove_model("tiny", paths=paths)
+    assert not cache.exists() and blob.exists()
+    assert result["pruned_blobs"] == result["reclaimed_bytes"] == 0
+
+
 def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
     para, sense = catalog.BUILTIN_MODELS[-2:]
     primary = _hf_cache(paths, "funasr/paraformer-zh")
@@ -251,6 +417,7 @@ def test_prefer_complete_source_and_remove_both(paths):
     assert catalog.resolve_cached_source(spec, paths) == (ms, primary, True)
     result = catalog.remove_model(spec.alias, paths=paths)
     assert result["cache_paths"] == [str(primary), str(alternate)]
+    assert result["reclaimed_bytes"] == 16 and result["pruned_blobs"] == 0
     assert not primary.exists() and not alternate.exists()
     assert all((root / repo).exists() for repo in ms.aux_repos)
 
