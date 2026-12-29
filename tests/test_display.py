@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from asr_kit import cli, display, doctor
+from asr_kit import __version__, cli, display, doctor
 from asr_kit.backends import venv_python_path
 from asr_kit.config import save_user_config
 
@@ -153,7 +153,7 @@ def test_backend_status_and_diagnostics(invoke, home, monkeypatch):
     )
     report = invoke("doctor", "--no-network").out
     for label in (
-        "asr-kit 0.1.0",
+        f"asr-kit {__version__}",
         str(home.root),
         "Hardware",
         "RTX 4060",

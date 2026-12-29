@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.1
+
+CLI usability, routing policy management, and guided setup improvements.
+
+- Added `asr-kit route` (`show`, `set`, `rm`, `fallback`, `reset`) with language normalization, catalog model-to-engine inference, mismatch validation, and broken-route diagnostics.
+- Added CJK-aware human-readable tables and sectioned summaries for `models list`, `models info`, `backend list`, `route show`, `doctor`, `config show`, `setup`, and `update` (keeping `--json` envelopes unchanged).
+- Split `asr-kit models list` human view into Installed Models and Available to Download sections with active route badges and `--available` filter.
+- Upgraded `asr-kit setup` with a 4-step interactive terminal wizard (backends & accelerator, download mirror, language/model routing policy, and optional model pre-download) plus non-interactive flags (`--zh-model`, `--default-model`, `--local-only`, `--pull-models`).
+
 ## v0.1.0
 
 Initial release of asr-kit for Python 3.10 and later.

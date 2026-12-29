@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from asr_kit import cli, doctor, updater
+from asr_kit import __version__, cli, doctor, updater
 from asr_kit.config import load_user_config
 from asr_kit.models import TranscriptDoc, TranscriptSegment
 from asr_kit.router import TranscriptionResult
@@ -43,7 +43,7 @@ def test_doctor_compact_report_and_notice(monkeypatch, home, invoke):
     result = invoke("doctor", "--no-network", "--json")
     assert result["update_available"] == NOTICE
     data = result["data"]
-    assert data["version"] == "0.1.0" and data["schema_version"] == "1.0"
+    assert data["version"] == __version__ and data["schema_version"] == "1.0"
     assert data["home"]["root"] == str(home.root)
     assert data["models"] == {
         "installed_count": 1,
