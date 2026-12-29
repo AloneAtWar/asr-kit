@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.3
+
+Multi-source automatic model failover and actionable error diagnostics.
+
+- Added automatic multi-source failover for model downloads (`ModelScope → Hugging Face → hf-mirror` for FunASR models including VAD/punctuation aux repos; `Hugging Face ↔ hf-mirror` for faster-whisper; private custom mirror URLs isolated without leaking to public hubs).
+- Moved uncached model auto-download in `transcribe` before acquiring the GPU lock, and added offline worker loading (`HF_HUB_OFFLINE=1` / `FUNASR_MODELSCOPE_LOCAL_ONLY=1` with `hub="hf"`/`"ms"`) from whichever cached hub succeeded.
+- Updated `models list`, `models info`, `models rm`, and `route show` to recognize cached models across all sources without duplicate unknown entries.
+- Added `extract_error_summary()` and upgraded human CLI error reporting to print per-attempt failure reasons, `Cause:`, and `Hint:` cleanly to stderr (with HTML stripping and secret redaction).
+- Allowed `asr-kit update --yes` to fall back to a fresh 24h cache if the forced online check fails transiently.
+
 ## v0.1.2
 
 Update-check reliability fix for shared/NAT/VPN IPs.
