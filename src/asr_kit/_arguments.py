@@ -71,13 +71,28 @@ def build_parser() -> argparse.ArgumentParser:
     models = commands.add_parser("models", parents=[common], help="Manage the shared model cache")
     actions = models.add_subparsers(dest="action", required=True)
     listing = actions.add_parser("list", parents=[common])
-    listing.add_argument("--installed", action="store_true")
+    cache = listing.add_mutually_exclusive_group()
+    cache.add_argument("--installed", action="store_true", help="Show cached models only")
+    cache.add_argument("--available", action="store_true", help="Show uncached models only")
     listing.add_argument("--engine", choices=list(RECIPES))
     for name in ("info", "rm", "pull"):
         action = actions.add_parser(name, parents=[common])
         action.add_argument("model")
         if name == "pull":
             action.add_argument("--mirror")
+
+    route = commands.add_parser("route", parents=[common], help="Inspect or edit language routing")
+    actions = route.add_subparsers(dest="action", required=True)
+    actions.add_parser("show", parents=[common], help="Show routes and local readiness")
+    rule = actions.add_parser("set", parents=[common], help="Choose a model for a language")
+    rule.add_argument("lang", help="Language code or default")
+    rule.add_argument("model")
+    rule.add_argument("--engine", choices=ASR_REGISTRY.names(), help="Inferred for local models")
+    remove = actions.add_parser("rm", parents=[common], help="Remove a language override")
+    remove.add_argument("lang")
+    chain = actions.add_parser("fallback", parents=[common], help="Set fallback order")
+    chain.add_argument("engines", help="Comma-separated engine names")
+    actions.add_parser("reset", parents=[common], help="Reset routing overrides")
 
     doctor = commands.add_parser("doctor", parents=[common], help="Diagnose local readiness")
     doctor.add_argument("--no-network", action="store_true", help="Use only cached update data")
@@ -96,10 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--check", action="store_true", help="Only check for a stable release")
     mode.add_argument("--yes", action="store_true", help="Execute the upgrade when available")
     update.add_argument("--force", action="store_true", help="Bypass cached release data")
-    setup = commands.add_parser("setup", parents=[common], help="Plan or install local backends")
+    setup = commands.add_parser("setup", parents=[common], help="Configure backends and models")
     setup.add_argument(
         "--backends", default=",".join(RECIPES), help="Comma-separated backend names"
     )
-    setup.add_argument("--yes", action="store_true", help="Install missing local backends")
+    setup.add_argument("--yes", action="store_true", help="Apply the plan without prompting")
+    setup.add_argument("--zh-model", help="Choose the Chinese language model")
+    setup.add_argument("--default-model", help="Choose the default language model")
+    setup.add_argument("--local-only", action="store_true", help="Remove cloud fallback")
+    setup.add_argument("--pull-models", action="store_true", help="Fetch uncached default models")
     _accelerator(setup)
     return parser

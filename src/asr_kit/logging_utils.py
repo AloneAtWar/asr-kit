@@ -40,18 +40,19 @@ def scrub(text: str) -> str:
     return _ASSIGNMENT.sub(r"\1[redacted]", text)
 
 
-def _safe(value: Any) -> Any:
+def scrub_fields(value: Any) -> Any:
+    """Redact secrets by field name before rendering nested text or JSON."""
     if isinstance(value, str):
         return scrub(value)
     if isinstance(value, dict):
         return {
             name: "[redacted]"
             if re.fullmatch(_SECRET_NAME, str(name), re.IGNORECASE)
-            else _safe(item)
+            else scrub_fields(item)
             for name, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_safe(item) for item in value]
+        return [scrub_fields(item) for item in value]
     return value
 
 
@@ -75,7 +76,7 @@ def emit_json_envelope(
         "next_action": next_action,
         "update_available": update_available,
     }
-    payload = {key: _safe(value) for key, value in fields.items() if value is not None}
+    payload = {key: scrub_fields(value) for key, value in fields.items() if value is not None}
     _ensure_utf8(sys.stdout)
     print(json.dumps(payload, ensure_ascii=False, allow_nan=False), flush=True)
 
@@ -84,7 +85,7 @@ class StderrLogger:
     """Write redacted diagnostics without changing global logging configuration."""
 
     def emit(self, level: str, message: str, **fields: Any) -> None:
-        suffix = " " + json.dumps(_safe(fields), ensure_ascii=False) if fields else ""
+        suffix = " " + json.dumps(scrub_fields(fields), ensure_ascii=False) if fields else ""
         _ensure_utf8(sys.stderr)
         print(f"[{level.upper()}] {scrub(message)}{suffix}", file=sys.stderr, flush=True)
 

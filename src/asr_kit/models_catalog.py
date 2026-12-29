@@ -317,11 +317,12 @@ def pull_model(
     paths: HomePaths | None = None,
     mirror: str = "default",
     config: Mapping[str, Any] | None = None,
+    engine: str | None = None,
     logger: StderrLogger | None = None,
 ) -> dict[str, Any]:
     """Pass repository IDs as arguments, never interpolated into Python code."""
     paths = paths or HomePaths()
-    spec = resolve_model_spec(name, config=config)
+    spec = resolve_model_spec(name, engine=engine, config=config)
     env = model_cache_env(paths, mirror=mirror)
     runtime = resolve_backend_runtime(spec.engine, paths=paths)
     if runtime is None:

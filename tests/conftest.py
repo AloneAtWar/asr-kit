@@ -1,11 +1,40 @@
-"""Loopback HTTP fixture. Tests supply each response and inspect the captured requests."""
+"""Isolated CLI storage, captured JSON output and loopback HTTP fixtures."""
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
 import pytest
+
+from asr_kit import cli
+from asr_kit.config import HomePaths
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("ASR_KIT_") or name == "OPENAI_API_KEY":
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("ASR_KIT_HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("ASR_KIT_NO_UPDATE_CHECK", "1")
+    return HomePaths()
+
+
+@pytest.fixture
+def invoke(capsys, home):
+    def execute(*args, code=0):
+        assert cli.main([str(arg) for arg in args]) == code
+        captured = capsys.readouterr()
+        if "--json" in args:
+            assert len(captured.out.splitlines()) == 1
+            result = json.loads(captured.out)
+            assert result["ok"] == (code == 0)
+            return result
+        return captured
+
+    return execute
 
 
 @pytest.fixture

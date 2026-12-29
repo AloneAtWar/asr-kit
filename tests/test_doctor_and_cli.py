@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -8,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from asr_kit import cli, doctor, updater
-from asr_kit.config import HomePaths, load_user_config
+from asr_kit.config import load_user_config
 from asr_kit.models import TranscriptDoc, TranscriptSegment
 from asr_kit.router import TranscriptionResult
 
@@ -20,36 +19,11 @@ NOTICE = {
 }
 
 
-@pytest.fixture(autouse=True)
-def home(tmp_path, monkeypatch):
-    for name in list(os.environ):
-        if name.startswith("ASR_KIT_") or name == "OPENAI_API_KEY":
-            monkeypatch.delenv(name)
-    monkeypatch.setenv("ASR_KIT_HOME", str(tmp_path / "h"))
-    monkeypatch.setenv("ASR_KIT_NO_UPDATE_CHECK", "1")
-    return HomePaths()
-
-
 @pytest.fixture
 def media(tmp_path):
     path = tmp_path / "talk.wav"
     path.write_bytes(b"fake audio")
     return path
-
-
-@pytest.fixture
-def invoke(capsys):
-    def execute(*args, code=0):
-        assert cli.main([str(arg) for arg in args]) == code
-        captured = capsys.readouterr()
-        if "--json" in args:
-            assert len(captured.out.splitlines()) == 1
-            result = json.loads(captured.out)
-            assert result["ok"] == (code == 0)
-            return result
-        return captured
-
-    return execute
 
 
 def test_doctor_compact_report_and_notice(monkeypatch, home, invoke):
@@ -84,7 +58,7 @@ def test_doctor_compact_report_and_notice(monkeypatch, home, invoke):
 
 
 @pytest.mark.parametrize("machine", [True, False])
-def test_cli_subprocess_through_real_worker(media, tmp_path, monkeypatch, machine):
+def test_cli_subprocess_through_real_worker(media, tmp_path, monkeypatch, machine, home):
     (tmp_path / "faster_whisper.py").write_text(
         """
 import os
@@ -270,7 +244,10 @@ def test_config_commands(invoke, home, machine):
     }
     assert load_user_config() == expected
     shown = invoke("config", "show", *flags)
-    assert (shown["data"]["device"] if machine else json.loads(shown.out)["device"]) == "cpu"
+    if machine:
+        assert shown["data"]["device"] == "cpu"
+    else:
+        assert "device: cpu" in shown.out
     invoke("config", "reset", "device", *flags)
     assert "device" not in load_user_config()
     invoke(*flags, "config", "reset")
@@ -341,7 +318,12 @@ def test_update_and_doctor_modes(invoke, monkeypatch, machine):
     monkeypatch.setattr(cli, "perform_update", upgrade)
     invoke("update", "--yes", *flags)
     assert upgrade.call_args.kwargs["yes"]
-    report = Mock(return_value={"update_available": None, "issues": []})
+    monkeypatch.setattr(
+        doctor,
+        "probe_hardware",
+        lambda: {"os": "test", "arch": "test", "cpu_count": 4, "nvidia": {"available": False}},
+    )
+    report = Mock(wraps=doctor.run_doctor)
     monkeypatch.setattr(cli, "run_doctor", report)
     invoke("doctor", "--no-network", *flags)
     assert not report.call_args.kwargs["check_network"]

@@ -6,8 +6,9 @@ Python process. The console command and `python -m asr_kit` share one interface.
 
 **Audio privacy.** The default route can send a recording to `cloud-asr` when the
 configured API key is present and local engines are unavailable or request fallback.
-For local-only use, pass `--engine faster-whisper` or `--engine funasr`, or remove
-`cloud-asr` from `routing.fallback_chain`. An explicit engine stays on that engine.
+For local-only use, pass `--engine faster-whisper` or `--engine funasr`. To configure
+local fallback, run `asr-kit route fallback faster-whisper,funasr` and verify
+that `asr-kit route show` lists no explicit cloud language routes.
 Installing backends, fetching uncached models and checking releases can still use the
 network. `--no-update-check` controls release checks only.
 
@@ -32,6 +33,42 @@ The last command writes `out/interview.json`, `out/interview.srt` and
 both local backends. Run `asr-kit transcribe interview.wav --lang auto --json` to
 let the router choose. Use `--no-update-check` for predictable offline runs with
 already cached models.
+
+### Guided and automated setup
+
+Run `asr-kit setup` in a terminal for a four-step wizard.
+
+1. Review detected hardware and installed backends. Press Enter to install the
+   missing selections, type backend names separated by commas, or enter `none`.
+   The suggested accelerator is CUDA when an NVIDIA GPU is available and CPU
+   otherwise. Existing environments are left in place.
+2. Keep the current Hugging Face mirror or select the official endpoint,
+   `hf-mirror` or a custom HTTP(S) URL.
+3. Choose the Chinese and default models and whether cloud fallback is allowed.
+   The wizard offers models for the backends you have or plan to install.
+4. Review uncached default models. Press Enter to defer downloads or type
+   `y` to fetch them, including any missing auxiliary repositories.
+
+The wizard collects all answers before starting work. Ctrl-C or EOF at a prompt
+cancels setup. It saves the selected settings together after the requested
+installs and downloads succeed. A failed download can leave a successfully
+installed backend in place. Running setup again skips that backend.
+
+With `--json`, redirected stdin or redirected stdout, setup prints a plan.
+Add `--yes` to apply it without prompting. For example, preview and then apply
+a local setup with two smaller models.
+
+```sh
+asr-kit setup --json --zh-model sensevoice-small --default-model small --local-only --pull-models
+asr-kit setup --yes --zh-model sensevoice-small --default-model small --local-only --pull-models
+```
+
+Use `--backends faster-whisper` to limit installation to one backend. The
+`--zh-model` and `--default-model` flags infer the engine from each local model.
+`--pull-models` fetches uncached Chinese and default models whose backends are
+available after setup. It skips cloud models and downloads a shared repository
+once. `--local-only` removes cloud fallback. An explicit cloud route still takes
+priority. Review these with `asr-kit route show`.
 
 ### Runtime selection
 
@@ -82,6 +119,34 @@ explicit engines and fallback attempts. For example, setting
 `routing.by_language.zh.model` to `sensevoice-small` changes the model used by
 `--engine funasr --lang zh`. An explicit `--model` takes priority.
 
+### Inspect and change routing
+
+```sh
+asr-kit route show
+asr-kit route set zh-CN sensevoice-small
+asr-kit route set default large-v3
+asr-kit route set ja medium
+asr-kit route fallback faster-whisper,funasr
+asr-kit route show --json
+```
+
+`route set` normalizes language tags (`zh-CN` becomes `zh`, `en-US` becomes
+`en`) and checks local models against the catalog and your aliases. Use
+`default` for unmatched languages. An incompatible explicit engine produces
+`MODEL_ENGINE_MISMATCH`. To deliberately route a language to a remote service,
+use an explicit cloud engine, for example
+`asr-kit route set en whisper-1 --engine cloud-asr`.
+
+These commands edit the same settings shown by `asr-kit config show`. Pass
+`--config PATH` to target a separate file. `route rm ja` removes the saved
+Japanese rule. Removing a Chinese override restores the inherited Chinese
+rule. Change `default` with `route set default MODEL` or clear all routing
+overrides with `route reset`. Other configuration sections stay intact.
+
+`route show` reports backend availability, local model readiness including
+auxiliary repositories, the ordered fallback chain and the language detection
+clip duration. Editing routes does not install or download anything.
+
 ## CLI reference
 
 `--config PATH`, `--json` and `--no-update-check` work before or after the
@@ -94,15 +159,19 @@ for accepted arguments.
 | `backend list` | Show isolated, direct, missing and API modes, environment sizes and key presence. |
 | `backend install NAME`, `backend repair NAME` | Use `--auto`, `--cuda` or `--cpu`, optionally `--python VERSION` and `--mirror INDEX`. |
 | `backend uninstall NAME` | Remove a managed local environment. |
-| `models list` | Include cache status, approximate sizes and VRAM estimates. Filter with `--installed` or `--engine NAME`. |
+| `models list` | Show installed models, available downloads and active language routes. Choose either `--installed` or `--available`, optionally with `--engine NAME`. |
 | `models info MODEL`, `models pull MODEL` | Inspect a cache entry or fetch the primary and auxiliary repositories. Pull accepts `--mirror ENDPOINT`. |
 | `models rm MODEL` | Remove the primary cached repository. Shared auxiliary repositories remain. |
+| `route show` | Inspect effective rules, backend and cache status, fallback order and LID clip length. |
+| `route set LANG MODEL [--engine NAME]` | Set a language or default route. Local models infer their engine. |
+| `route rm LANG`, `route reset` | Clear a language override or reset the routing section. |
+| `route fallback ENGINES` | Set a comma-separated fallback order. Repeated names are deduplicated in order. |
 | `doctor [--no-network]` | Show versions, paths, hardware, tools, GPU locks, backends, cache totals, routes, issues and release status. |
 | `config show`, `config path` | Inspect effective settings or the selected file. |
 | `config set KEY VALUE`, `config reset [KEY]` | Write one dotted key, remove an override or reset the whole selected file. |
 | `update [--check] [--force]` | Display an upgrade plan or check a release. `--force` bypasses cached release data. |
 | `update --yes` | Apply an available update using the detected installer. |
-| `setup [--yes]` | Recommend or install missing local backends. Accepts `--backends CSV`, `--auto`, `--cpu`, `--cuda` and `--mirror INDEX`. |
+| `setup [--yes]` | Configure local backends with `--backends CSV`, `--auto`, `--cpu`, `--cuda`, `--mirror ENDPOINT`, `--zh-model MODEL`, `--default-model MODEL`, `--local-only` and `--pull-models`. |
 
 ### Transcription flags
 
@@ -167,7 +236,10 @@ The cloud backend posts the original media, optional language and prompt to
 For local backends, the shared cache uses `models/huggingface/hub` and
 `models/modelscope`. Backend package mirrors accept `tuna`, `aliyun` or a
 custom PyPI-compatible URL. A model mirror and a package index serve different
-purposes. Set `--mirror` on the relevant command.
+purposes. Use `backend install --mirror` for a custom package index. A custom
+URL passed to `setup --mirror` is saved for Hugging Face downloads. The legacy
+`setup --mirror tuna` and `setup --mirror aliyun` options affect package
+installation only and preserve the configured model mirror.
 
 ## Agent contract
 
@@ -205,9 +277,12 @@ runtime error. Exit 1 indicates an unexpected exception. Inspect `error.code`,
 }
 ```
 
-`setup --json` and setup with redirected stdin never prompt. Inspect
-`data.missing` and `data.accelerator`, present the plan, and pass `--yes` only
-after the user approves installing the missing packages.
+`setup --json` never prompts. Inspect `data.missing`, `data.accelerator`,
+`data.routing` and `data.models_to_pull`. The latter lists uncached candidates.
+`data.pull_models` indicates whether downloads are requested. Present the plan
+and pass `--yes` after the user approves. `models list --json` keeps one flat
+list of records. `route show --json` returns `by_language`, `fallback_chain`,
+`lid_clip_sec` and a `routes` list with per-rule availability and cache status.
 
 ### Transcript schema v1.0
 

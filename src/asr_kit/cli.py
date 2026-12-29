@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from . import display
 from ._arguments import build_parser
 from .backends import (
     RECIPES,
@@ -33,10 +34,19 @@ from .engines import TranscribeOptions
 from .errors import ASRKitError, ConfigError
 from .formatters import parse_formats, write_outputs
 from .gpu import probe_hardware
-from .logging_utils import StderrLogger, emit_json_envelope, ensure_utf8_stdio, scrub
+from .logging_utils import StderrLogger, emit_json_envelope, ensure_utf8_stdio, scrub, scrub_fields
 from .models_catalog import get_model_info, list_models, pull_model, remove_model
 from .router import transcribe_media
-from .updater import check_for_update, envelope_update_notice, perform_update
+from .routing_config import (
+    fallback_chain,
+    fallback_warnings,
+    model_rule,
+    route_language,
+    route_report,
+    save_settings,
+)
+from .setup_wizard import plan_setup
+from .updater import check_for_update, detect_install_method, envelope_update_notice, perform_update
 
 
 @dataclass
@@ -125,46 +135,95 @@ def _transcribe(
     return _Result(data, summary, result.warnings, notice=notice)
 
 
+def _route(args: argparse.Namespace, config: dict[str, Any], paths: HomePaths) -> _Result:
+    path = args.config or paths.config_file
+    if args.action == "show":
+        return _Result(route_report(config, paths))
+    if args.action == "reset":
+        reset_user_config("routing", path=path)
+        return _Result({"path": str(path)}, f"Reset routing overrides in {path}.")
+    if args.action == "fallback":
+        chain = fallback_chain(args.engines)
+        warnings = fallback_warnings(config["routing"]["by_language"], chain)
+        save_settings(path, {"routing.fallback_chain": chain})
+        return _Result(
+            {"fallback_chain": chain, "path": str(path)},
+            f"Fallback chain  {' → '.join(chain)}",
+            warnings,
+        )
+    lang = route_language(args.lang)
+    key = f"routing.by_language.{lang}"
+    data = {"language": lang, "path": str(path)}
+    if args.action == "rm":
+        if lang == "default":
+            raise ConfigError(
+                "The default route is required.",
+                code="DEFAULT_ROUTE_REQUIRED",
+                suggested_action="Run asr-kit route set default <model> or asr-kit route reset.",
+            )
+        reset_user_config(key, path=path)
+        return _Result(data, f"Cleared the {lang} override in {path}.")
+    rule = model_rule(args.model, config, args.engine)
+    save_settings(path, {key: rule})
+    return _Result({**data, **rule}, f"{lang} → {rule['engine']} / {rule['model']}")
+
+
 def _setup(
-    args: argparse.Namespace, paths: HomePaths, mirror: str, logger: StderrLogger
+    args: argparse.Namespace, config: dict[str, Any], paths: HomePaths, logger: StderrLogger
 ) -> _Result:
-    names = list(dict.fromkeys(name.strip() for name in args.backends.split(",")))
-    if not all(name in RECIPES for name in names):
-        raise ConfigError(f"Choose local backends from {', '.join(RECIPES)}.")
-    hardware = probe_hardware()
-    accelerator = args.accelerator
-    if not accelerator or accelerator == "auto":
-        accelerator = "cuda" if hardware["nvidia"]["available"] else "cpu"
-    missing = [name for name in names if resolve_backend_runtime(name, paths=paths) is None]
-    data = {
-        "backends": names,
-        "accelerator": accelerator,
-        "missing": missing,
-        "executed": False,
-        "mirror": mirror,
-        "hardware": hardware,
-    }
-    if not missing:
-        return _Result(data, "All selected backends are available.")
-    description = f"Install {', '.join(missing)} for {accelerator}"
-    execute = args.yes
-    if not execute and not args.json and sys.stdin.isatty() and sys.stdout.isatty():
-        execute = input(f"{description}? [y/N] ").strip().lower() in ("y", "yes")
-    if not execute:
-        return _Result(data, description, next_action="Repeat this setup command with --yes.")
-    data["installed"] = [
-        install_backend(name, paths=paths, mirror=mirror, accelerator=accelerator, logger=logger)
-        for name in missing
-    ]
-    data["executed"] = True
-    return _Result(data, f"Installed {', '.join(missing)} for {accelerator}.")
+    installed = {name for name in RECIPES if resolve_backend_runtime(name, paths=paths) is not None}
+    plan = plan_setup(args, config, paths, probe_hardware(), installed)
+    data = plan.data
+    routing = data["routing"]
+    warnings = fallback_warnings(routing["by_language"], routing["fallback_chain"])
+    if data["pull_models"]:
+        for language in ("zh", "default"):
+            rule = routing["by_language"][language]
+            engine = rule["engine"]
+            if engine in RECIPES and engine not in installed and engine not in data["missing"]:
+                warnings.append(
+                    f"Skipping the {language} download. Install {engine} to use that route."
+                )
+    result = _Result(data, warnings=warnings)
+    if not plan.execute:
+        result.next_action = "Repeat this setup command with --yes."
+        return result
+    if data["missing"]:
+        data["installed"] = [
+            install_backend(
+                name,
+                paths=paths,
+                mirror=plan.package_mirror,
+                accelerator=data["accelerator"],
+                logger=logger,
+            )
+            for name in data["missing"]
+        ]
+    if plan.downloads:
+        data["pulled"] = [
+            pull_model(
+                spec.alias,
+                paths=paths,
+                mirror=data.get("model_mirror", data["mirror"]),
+                config=config,
+                engine=spec.engine,
+                logger=logger,
+            )
+            for spec in plan.downloads
+        ]
+    if plan.changes:
+        save_settings(args.config or paths.config_file, plan.changes)
+    data["executed"] = bool(data["missing"] or plan.changes or plan.downloads)
+    return result
 
 
 def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
     paths = HomePaths()
     if args.command == "config" and args.action != "show":
         return _config(args, args.config or paths.config_file)
-    config = load_config(args.config)
+    editing = args.command == "setup" or (args.command == "route" and args.action != "show")
+    new_file = editing and args.config is not None and not args.config.exists()
+    config = load_config(None if new_file else args.config)
     if args.no_update_check:
         config["update"]["enabled"] = False
     mirror = getattr(args, "mirror", None) or config["mirror"]
@@ -173,7 +232,14 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
     if args.command == "transcribe":
         return _transcribe(args, config, paths, logger)
     if args.command == "setup":
-        return _setup(args, paths, mirror, logger)
+        try:
+            return _setup(args, config, paths, logger)
+        except (KeyboardInterrupt, EOFError) as exc:
+            raise ConfigError(
+                "Setup cancelled. No changes made to configuration.", code="SETUP_CANCELLED"
+            ) from exc
+    if args.command == "route":
+        return _route(args, config, paths)
     if args.command == "doctor":
         report = run_doctor(config, paths=paths, check_network=not args.no_network)
         return _Result(report, notice=report["update_available"])
@@ -182,21 +248,36 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
             return _Result(list_backends(paths=paths, config=config))
         if args.action == "uninstall":
             return _Result(uninstall_backend(args.name, paths=paths))
-        kwargs = dict(paths=paths, mirror=mirror, python_version=args.python_version, logger=logger)
+        kwargs = dict(
+            paths=paths,
+            mirror=args.mirror or (mirror if mirror in ("tuna", "aliyun") else "default"),
+            python_version=args.python_version,
+            logger=logger,
+        )
         if args.action == "repair":
             return _Result(repair_backend(args.name, accelerator=args.accelerator, **kwargs))
         return _Result(install_backend(args.name, accelerator=args.accelerator or "auto", **kwargs))
     if args.command == "models":
         if args.action == "list":
-            return _Result(
-                list_models(paths=paths, installed_only=args.installed, engine=args.engine)
+            rows = list_models(paths=paths, installed_only=args.installed, engine=args.engine)
+            if args.available:
+                rows = [row for row in rows if not row["installed"]]
+            summary = (
+                None
+                if args.json
+                else display.models(
+                    rows, config, installed=args.installed, available=args.available
+                )
             )
+            return _Result(rows, summary)
         if args.action == "pull":
             return _Result(
                 pull_model(args.model, paths=paths, config=config, mirror=mirror, logger=logger)
             )
-        model_fn = remove_model if args.action == "rm" else get_model_info
-        return _Result(model_fn(args.model, paths=paths, config=config))
+        if args.action == "rm":
+            return _Result(remove_model(args.model, paths=paths, config=config))
+        info = get_model_info(args.model, paths=paths, config=config)
+        return _Result(info, None if args.json else display.model_info(info, config))
     allow_network = not args.no_update_check
     if args.check:
         return _Result(
@@ -206,6 +287,20 @@ def _dispatch(args: argparse.Namespace, logger: StderrLogger) -> _Result:
     if plan.get("returncode"):
         raise ConfigError("Upgrade command failed.", code="UPDATE_FAILED", details=plan)
     return _Result(plan)
+
+
+def _human(command: str, data: Any) -> str:
+    if command == "backend list":
+        return display.backends(data)
+    if command == "route show":
+        return display.routes(data)
+    if command == "doctor":
+        return display.doctor(data)
+    if command == "setup":
+        return display.setup(data)
+    if command == "update":
+        return display.update(data if "method" in data else {**data, **detect_install_method()})
+    return display.settings(scrub_fields(data))
 
 
 def _output(result: _Result, command: str, machine: bool, logger: StderrLogger) -> None:
@@ -219,7 +314,7 @@ def _output(result: _Result, command: str, machine: bool, logger: StderrLogger) 
             update_available=result.notice,
         )
         return
-    print(scrub(result.summary or json.dumps(result.data, ensure_ascii=False, indent=2)))
+    print(scrub(result.summary or _human(command, result.data)))
     if result.next_action:
         print(result.next_action)
     for warning in result.warnings:
