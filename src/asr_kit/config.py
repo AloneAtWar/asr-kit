@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ._files import atomic_write_text
 from ._yaml_subset import load_subset
@@ -56,6 +57,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "retry": asdict(RetryPolicy()),
 }
+
+
+def validate_mirror_url(mirror: str) -> str:
+    """Validate a custom package or model endpoint without echoing credentials."""
+    try:
+        url = urlsplit(mirror)
+        if (
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and not any(char.isspace() for char in mirror)
+            and url.port != 0
+        ):
+            return mirror
+    except ValueError as exc:
+        raise ConfigError("Invalid mirror URL.", code="INVALID_MIRROR") from exc
+    raise ConfigError("Expected an HTTP or HTTPS mirror URL.", code="INVALID_MIRROR")
 
 
 def resolve_home_dir() -> Path:
