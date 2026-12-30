@@ -136,7 +136,7 @@ def test_removal_summaries(invoke):
 def test_catalog_sections_filters_and_unchanged_rows(invoke, home):
     first = invoke("models", "list").out
     assert "Installed Models (0)\n(none installed yet)" in first
-    assert "Available to Download (8)" in first and "asr-kit route show" in first
+    assert "Available to Download (9)" in first and "asr-kit route show" in first
     assert "ALIASES" in first and "VRAM" in first and "1.6 GB" in first
     assert "default" in next(
         line for line in first.splitlines() if line.startswith("large-v3-turbo")
@@ -158,7 +158,7 @@ def test_catalog_sections_filters_and_unchanged_rows(invoke, home):
     pending = invoke("models", "list", "--available", "--json")["data"]
     assert cached == [r for r in rows if r["installed"]]
     assert pending == [r for r in rows if not r["installed"]]
-    assert len(rows) == 8 and cached[0]["size_bytes"] == 4
+    assert len(rows) == 9 and cached[0]["size_bytes"] == 4
     assert set(cached[0]) == {
         "alias",
         "aliases",

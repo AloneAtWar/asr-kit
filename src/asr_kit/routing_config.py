@@ -32,6 +32,11 @@ def model_rule(model: str, config: Mapping[str, Any], engine: str | None = None)
     if engine == "cloud-asr":
         return {"engine": engine, "model": model}
     spec = resolve_model_spec(model, engine=engine, config=config)
+    if spec.engine not in ASR_REGISTRY.names():
+        raise ConfigError(
+            f"Model {spec.alias} belongs to {spec.engine}, not an ASR engine.",
+            code="MODEL_ENGINE_MISMATCH",
+        )
     return {"engine": spec.engine, "model": spec.alias}
 
 

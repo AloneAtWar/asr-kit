@@ -436,3 +436,126 @@ def test_unrelated_error_does_not_trigger_gpu_retry(whisper, job):
     with pytest.raises(FallbackError, match="room audio"):
         fw.handle_request(job)
     whisper.WhisperModel.assert_called_once()
+
+
+def _fake_sherpa_module(monkeypatch, segments, *, fail_providers=()):
+    providers_seen = []
+
+    class FakeResult(list):
+        def sort_by_start_time(self):
+            return sorted(self, key=lambda item: item.start)
+
+    class FakeDiarizer:
+        sample_rate = 16000
+
+        def __init__(self, config):
+            provider = config.segmentation.provider
+            providers_seen.append(provider)
+            if provider in fail_providers:
+                raise RuntimeError(f"{provider} provider failed")
+            self.config = config
+
+        def process(self, samples):
+            self.samples = samples
+            return FakeResult(segments)
+
+    module = SimpleNamespace(
+        OfflineSpeakerSegmentationPyannoteModelConfig=lambda **kw: SimpleNamespace(**kw),
+        OfflineSpeakerSegmentationModelConfig=lambda **kw: SimpleNamespace(**kw),
+        SpeakerEmbeddingExtractorConfig=lambda **kw: SimpleNamespace(**kw),
+        FastClusteringConfig=lambda **kw: SimpleNamespace(**kw),
+        OfflineSpeakerDiarizationConfig=lambda **kw: SimpleNamespace(**kw, validate=lambda: True),
+        OfflineSpeakerDiarization=FakeDiarizer,
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", module)
+    return providers_seen
+
+
+def _make_wav(path, *, rate=16000, channels=1, frames=b"\x00\x00" * 160):
+    import wave
+
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(frames)
+    return path
+
+
+def test_sherpa_worker_normalizes_speaker_ids_in_order(tmp_path, monkeypatch):
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    wav = _make_wav(tmp_path / "sample.wav")
+    segments = [
+        SimpleNamespace(start=2.0, end=3.5, speaker=7),
+        SimpleNamespace(start=0.2, end=1.4, speaker=3),
+        SimpleNamespace(start=3.6, end=4.0, speaker=3),
+        SimpleNamespace(start=1.5, end=1.5, speaker=9),
+    ]
+    providers = _fake_sherpa_module(monkeypatch, segments)
+    reply = sherpa_worker.handle_request(
+        {
+            "audio_path": str(wav),
+            "segmentation_model": "seg.onnx",
+            "embedding_model": "emb.onnx",
+            "device": "cpu",
+            "num_speakers": 2,
+            "cluster_threshold": 0.45,
+        }
+    )
+    assert providers == ["cpu"]
+    assert reply["actual_device"] == "cpu" and reply["fallback_reason"] is None
+    assert reply["turns"] == [
+        {"start_sec": 0.2, "end_sec": 1.4, "speaker": "SPEAKER_00"},
+        {"start_sec": 2.0, "end_sec": 3.5, "speaker": "SPEAKER_01"},
+        {"start_sec": 3.6, "end_sec": 4.0, "speaker": "SPEAKER_00"},
+    ]
+
+
+def test_sherpa_worker_cuda_fallback_and_strict_error(tmp_path, monkeypatch):
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    wav = _make_wav(tmp_path / "sample.wav")
+    segments = [SimpleNamespace(start=0.0, end=1.0, speaker=2)]
+    providers = _fake_sherpa_module(monkeypatch, segments, fail_providers={"cuda"})
+    req = {
+        "audio_path": str(wav),
+        "segmentation_model": "seg.onnx",
+        "embedding_model": "emb.onnx",
+        "device": "auto",
+        "try_cuda": True,
+    }
+    reply = sherpa_worker.handle_request(req)
+    assert providers == ["cuda", "cpu"]
+    assert reply["actual_device"] == "cpu"
+    assert "CUDA unavailable" in reply["fallback_reason"]
+
+    with pytest.raises(FallbackError) as error:
+        sherpa_worker.handle_request({**req, "device": "cuda"})
+    assert error.value.code == "CUDA_UNAVAILABLE"
+
+
+def test_sherpa_worker_empty_and_invalid_wav(tmp_path, monkeypatch):
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    _fake_sherpa_module(monkeypatch, [])
+    empty = _make_wav(tmp_path / "empty.wav", frames=b"")
+    reply = sherpa_worker.handle_request(
+        {
+            "audio_path": str(empty),
+            "segmentation_model": "seg.onnx",
+            "embedding_model": "emb.onnx",
+        }
+    )
+    assert reply["turns"] == []
+
+    bad = _make_wav(tmp_path / "stereo.wav", channels=2)
+    with pytest.raises(ConfigError) as error:
+        sherpa_worker.handle_request(
+            {
+                "audio_path": str(bad),
+                "segmentation_model": "seg.onnx",
+                "embedding_model": "emb.onnx",
+            }
+        )
+    assert error.value.code == "INVALID_MEDIA"

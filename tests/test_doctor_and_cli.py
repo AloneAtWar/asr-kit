@@ -530,7 +530,7 @@ def test_backend_and_model_subcommands(invoke, monkeypatch, machine):
             assert mock.call_args.kwargs["python_version"] == "3.11"
     rows = invoke(*flags, "backend", "list")
     if machine:
-        assert rows["command"] == "backend list" and len(rows["data"]) == 3
+        assert rows["command"] == "backend list" and len(rows["data"]) == 4
     invoke("models", "list", "--engine", "funasr", "--installed", *flags)
     info = invoke("models", *flags, "info", "tiny")
     if machine:
@@ -743,3 +743,34 @@ def test_common_flags_at_each_level(invoke, monkeypatch, tmp_path, position):
     args[position:position] = ["--no-update-check", "--json", "--config", config]
     data = invoke(*args)["data"]
     assert data["beam_size"] == 9 and not data["update"]["enabled"]
+
+
+def test_doctor_still_flags_missing_asr_when_only_diarizer_installed(invoke, monkeypatch):
+    monkeypatch.setattr(
+        doctor,
+        "list_backends",
+        lambda **kwargs: [
+            {
+                "backend": "faster-whisper",
+                "kind": "asr",
+                "installed": False,
+                "mode": "none",
+                "accelerator": "unknown",
+                "python_path": None,
+                "env_dir": None,
+                "env_size_bytes": 0,
+            },
+            {
+                "backend": "sherpa-onnx",
+                "kind": "diarizer",
+                "installed": True,
+                "mode": "isolated",
+                "accelerator": "cpu",
+                "python_path": "/venv/python",
+                "env_dir": "/venv",
+                "env_size_bytes": 100,
+            },
+        ],
+    )
+    report = invoke("doctor", "--no-network", "--json")["data"]
+    assert any("asr-kit setup --yes" in issue for issue in report["issues"])

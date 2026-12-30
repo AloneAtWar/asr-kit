@@ -43,6 +43,7 @@ def test_builtin_models_and_case_insensitive_aliases():
         "tiny",
         "paraformer-zh",
         "sensevoice-small",
+        "sherpa-pyannote-3dspeaker",
     ]
     assert catalog.resolve_model_spec("large-v3-turbo") == catalog.BUILTIN_MODELS[0]
     assert catalog.resolve_model_spec("LARGE-V3-TURBO-CT2").repo_id == (
@@ -76,6 +77,17 @@ def test_builtin_models_and_case_insensitive_aliases():
     )
     for spec in (para, sense):
         assert catalog.resolve_model_spec(spec.alt_sources[0].repo_id) == spec
+    sherpa = catalog.resolve_model_spec("sherpa-diarization")
+    assert sherpa.alias == "sherpa-pyannote-3dspeaker"
+    assert sherpa.engine == "sherpa-onnx" and sherpa.source == "huggingface"
+    assert sherpa.repo_id == "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0"
+    assert sherpa.aux_repos == ("csukuangfj/speaker-embedding-models",)
+    assert dict(sherpa.repo_files) == {
+        "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0": ("model.onnx",),
+        "csukuangfj/speaker-embedding-models": (
+            "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+        ),
+    }
 
 
 def test_catalog_size_and_vram_estimates(paths):
@@ -89,6 +101,7 @@ def test_catalog_size_and_vram_estimates(paths):
         "tiny": (75, 1000),
         "paraformer-zh": (900, 2000),
         "sensevoice-small": (900, 2000),
+        "sherpa-pyannote-3dspeaker": (35, 0),
     }
 
 
@@ -172,7 +185,7 @@ def test_candidate_order(mirror, dual, single):
         assert [item.label for item in candidates] == [labels[e] for e in expected]
         for item in candidates:
             assert catalog.ModelSource(
-                item.source, item.repo_id, item.aux_repos
+                item.source, item.repo_id, item.aux_repos, item.repo_files
             ) in catalog.all_model_sources(spec)
     custom = catalog.resolve_model_spec("iic/custom")
     assert catalog.download_candidates(custom, mirror=mirror) == [
@@ -379,7 +392,8 @@ def test_no_pruning_on_incomplete_reference_scan(paths, monkeypatch):
 
 
 def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
-    para, sense = catalog.BUILTIN_MODELS[-2:]
+    para = catalog.resolve_model_spec("paraformer-zh")
+    sense = catalog.resolve_model_spec("sensevoice-small")
     primary = _hf_cache(paths, "funasr/paraformer-zh")
     other = _hf_cache(paths, "FunAudioLLM/SenseVoiceSmall")
     vad = _hf_cache(paths, "funasr/fsmn-vad")
@@ -388,7 +402,7 @@ def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
     punc = _hf_cache(paths, "funasr/ct-punc")
     rows = catalog.list_models(paths=paths, installed_only=True)
     assert [row["alias"] for row in rows] == ["paraformer-zh", "sensevoice-small"]
-    assert len(catalog.list_models(paths=paths)) == 8
+    assert len(catalog.list_models(paths=paths)) == 9
     for row, cache in zip(rows, (primary, other), strict=True):
         assert row == catalog.get_model_info(row["alias"], paths=paths)
         assert row["cached_source"] == "huggingface"
@@ -440,8 +454,9 @@ def test_no_aux_cleanup_for_missing_primary(paths):
 
 def test_other_custom_models_protect_primary_and_aux_by_hub(paths):
     hub = paths.models_dir / "huggingface" / "hub"
+    sense_vad = catalog.resolve_model_spec("sensevoice-small").aux_repos[0]
     primary = _cache(paths.models_dir / "modelscope" / "iic/SenseVoiceSmall")
-    ms_vad = _cache(paths.models_dir / "modelscope" / catalog.BUILTIN_MODELS[-1].aux_repos[0])
+    ms_vad = _cache(paths.models_dir / "modelscope" / sense_vad)
     vad = _blob(hub, "aa123", b"vad")
     _link_weights(hub, "funasr/fsmn-vad", vad)
     _hf_cache(paths, "my/project")
@@ -453,7 +468,7 @@ def test_other_custom_models_protect_primary_and_aux_by_hub(paths):
                 "source": "huggingface",
                 "aux_repos": ["funasr/fsmn-vad"],
             },
-            "custom": {"repo_id": catalog.BUILTIN_MODELS[-1].aux_repos[0], "source": "modelscope"},
+            "custom": {"repo_id": sense_vad, "source": "modelscope"},
             "unrelated": "bad-alias",
         }
     }
@@ -539,7 +554,7 @@ def test_unsafe_alternate_aborts_before_any_deletion(paths, tmp_path):
 
 def test_hf_cache_install_status_and_removal(tmp_path):
     paths = HomePaths(tmp_path / "ASR data")
-    assert len(catalog.list_models(paths=paths)) == 8
+    assert len(catalog.list_models(paths=paths)) == 9
     assert not catalog.list_models(paths=paths, installed_only=True)
     root = paths.models_dir / "huggingface" / "hub"
     known = _cache(root / "models--Systran--faster-whisper-base")
@@ -859,3 +874,71 @@ def test_private_mirror_never_falls_back(paths, downloader, monkeypatch, name):
         catalog.pull_model("iic/custom", paths=paths, mirror=endpoint)
     assert unsupported.value.code == "INVALID_MIRROR"
     downloader.assert_called_once()
+
+
+def test_selective_repo_files_download_and_cache_resolution(paths, downloader):
+    def run(argv, *, env, timeout_sec, stream_stderr):
+        patterns = json.loads(env["ASR_KIT_DOWNLOAD_PATTERNS"])
+        assert patterns == {
+            "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0": ["model.onnx"],
+            "csukuangfj/speaker-embedding-models": [
+                "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+            ],
+        }
+        assert argv[5:] == [
+            "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+            "csukuangfj/speaker-embedding-models",
+        ]
+        Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
+        return CmdResult(0, "", "", argv)
+
+    downloader.side_effect = run
+    result = catalog.pull_model("sherpa-diarization", paths=paths)
+    assert result["alias"] == "sherpa-pyannote-3dspeaker"
+    assert result["engine"] == "sherpa-onnx"
+
+    hub = paths.models_dir / "huggingface" / "hub"
+    seg_repo = hub / "models--csukuangfj--sherpa-onnx-pyannote-segmentation-3-0"
+    emb_repo = hub / "models--csukuangfj--speaker-embedding-models"
+    (seg_repo / "snapshots" / "rev1").mkdir(parents=True)
+    (seg_repo / "snapshots" / "rev1" / "other.onnx").write_bytes(b"wrong")
+    spec = catalog.resolve_model_spec("sherpa-diarization")
+    # Another file in the same repo must not satisfy the required ONNX file.
+    assert catalog.resolve_cached_source(spec, paths) is None
+
+    seg_file = seg_repo / "snapshots" / "rev2" / "model.onnx"
+    seg_file.parent.mkdir(parents=True)
+    seg_file.write_bytes(b"seg")
+    (seg_repo / "refs").mkdir(parents=True)
+    (seg_repo / "refs" / "main").write_text("rev2\n", encoding="utf-8")
+    partial = catalog.resolve_cached_source(spec, paths)
+    assert partial is not None and not partial[2]
+
+    emb_file = (
+        emb_repo
+        / "snapshots"
+        / "rev1"
+        / "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+    )
+    emb_file.parent.mkdir(parents=True)
+    emb_file.write_bytes(b"emb")
+    complete = catalog.resolve_cached_source(spec, paths)
+    assert complete is not None and complete[2]
+    assert (
+        catalog.resolve_cached_file(
+            "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+            "huggingface",
+            "model.onnx",
+            paths,
+        )
+        == seg_file
+    )
+    assert (
+        catalog.resolve_cached_file(
+            "csukuangfj/speaker-embedding-models",
+            "huggingface",
+            "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+            paths,
+        )
+        == emb_file
+    )

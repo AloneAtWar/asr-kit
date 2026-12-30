@@ -277,6 +277,38 @@ def test_registered_diarizer_labels_segments(monkeypatch, engines, media, tmp_pa
     assert result.doc.segments[0].speaker == "alice"
 
 
+def test_diarizer_meta_and_warnings_propagate_and_skip_when_already_diarized(
+    monkeypatch, engines, media, tmp_path
+):
+    class RichDiarizer(Diarizer):
+        name = "rich"
+
+        def __init__(self, config, *, paths=None, logger=None):
+            self.paths = paths
+            self.last_meta = {"diarization_elapsed_sec": 0.25}
+            self.last_warnings = ["token=secret warning"]
+
+        def is_available(self):
+            return True
+
+        def diarize(self, audio_path, options):
+            assert options.model == "custom-diar"
+            return [SpeakerTurn(0, 2, "SPEAKER_00")]
+
+    registry = PluginRegistry("diarizer")
+    registry.register("rich", RichDiarizer)
+    monkeypatch.setattr(diarization, "DIARIZER_REGISTRY", registry)
+    opts = TranscribeOptions(language="en", device="cpu", diarize=True)
+    result = router.transcribe_media(
+        media,
+        {"diarization": {"backend": "rich", "model": "custom-diar"}},
+        options=opts,
+        paths=HomePaths(tmp_path),
+    )
+    assert result.doc.runtime_meta["diarization_elapsed_sec"] == 0.25
+    assert any("token=[redacted]" in w for w in result.warnings)
+
+
 def test_lid_respects_busy_device(engines, media, clip):
     engines["faster-whisper"].detect_language.side_effect = TransientError(
         "GPU busy", code="GPU_LOCKED"

@@ -1,6 +1,9 @@
 """Local backend package sets. The core interpreter never imports these packages."""
 
 from dataclasses import dataclass
+from typing import Literal
+
+BackendKind = Literal["asr", "diarizer"]
 
 
 @dataclass(frozen=True)
@@ -13,6 +16,7 @@ class BackendRecipe:
     cuda_index_url: str | None = None
     cpu_index_url: str | None = None
     description: str = ""
+    kind: BackendKind = "asr"
 
 
 _FUNASR_PACKAGES = (
@@ -21,6 +25,12 @@ _FUNASR_PACKAGES = (
     "funasr>=1.1.0",
     "modelscope>=1.18.0",
     "soundfile",
+    "huggingface-hub",
+)
+
+_SHERPA_PACKAGES = (
+    "sherpa-onnx>=1.10.0",
+    "numpy",
     "huggingface-hub",
 )
 
@@ -43,4 +53,15 @@ RECIPES = {
         cpu_index_url="https://download.pytorch.org/whl/cpu",
         description="FunASR models with PyTorch, ModelScope and Hugging Face.",
     ),
+    "sherpa-onnx": BackendRecipe(
+        name="sherpa-onnx",
+        python_version="3.11",
+        import_name="sherpa_onnx",
+        cuda_packages=_SHERPA_PACKAGES,
+        cpu_packages=_SHERPA_PACKAGES,
+        description="Offline speaker diarization with sherpa-onnx (ONNX Runtime).",
+        kind="diarizer",
+    ),
 }
+
+ASR_RECIPES = {name: recipe for name, recipe in RECIPES.items() if recipe.kind == "asr"}

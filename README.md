@@ -228,7 +228,7 @@ for accepted arguments.
 | Files | `-f/--format CSV` can repeat. Default `json,srt`. Also supports `vtt,txt`. `-o/--out-dir DIR` defaults to the source directory. `--output-stem NAME` replaces the source stem. |
 | Progress | `--progress-file PATH` receives atomic JSON with `progress` from 0 to 1 and `segment_count` for local transcription. When duration is known, `current_seconds` and `total_seconds` show the position in the recording. Use a distinct path per job. |
 | Models | `--mirror default/huggingface/hf/hf-mirror/modelscope` or a custom Hugging Face HTTP(S) endpoint. |
-| Speakers | `--diarize`, `--diarize-backend NAME`, `--num-speakers N`, `--min-speakers N` and `--max-speakers N` require a plugin. `--no-speaker-prefix` hides labels in text and subtitles while preserving JSON. |
+| Speakers | `--diarize`, `--diarize-backend NAME`, `--num-speakers N`, `--min-speakers N` and `--max-speakers N` enable speaker labeling (built-in `sherpa-onnx` backend or a custom plugin). `--no-speaker-prefix` hides labels in text and subtitles while preserving JSON. |
 
 Existing output files with the chosen names are replaced atomically, one file at a
 time. Use a unique output directory or stem for concurrent jobs on the same media.
@@ -276,8 +276,9 @@ asr-kit config reset device
 ```
 
 The local model catalog includes `large-v3-turbo-ct2` (also `large-v3-turbo`),
-`large-v3`, `medium`, `small`, `base`, `tiny`, `paraformer-zh` and
-`sensevoice-small` (also `SenseVoiceSmall`). A custom `org/repo` or a
+`large-v3`, `medium`, `small`, `base`, `tiny`, `paraformer-zh`,
+`sensevoice-small` (also `SenseVoiceSmall`) and `sherpa-pyannote-3dspeaker`
+(also `sherpa-diarization`, for `sherpa-onnx`). A custom `org/repo` or a
 `model_aliases` mapping can specify a different repository. Example JSON config
 for an alias and a cloud endpoint follows.
 
@@ -423,10 +424,30 @@ The updater recognizes uv tool, pipx, pip and editable installs. For pip install
 from Git over HTTP or HTTPS, the upgrade uses the original repository.
 Editable checkouts remain under the developer's control.
 
-## v0.2 roadmap
+## Speaker diarization
 
-Version 0.1 reserves speaker metadata and a diarizer plugin interface. The shipped
-registry is empty. `--diarize` fails before inference with
-`DIARIZATION_NOT_AVAILABLE` unless an application registers an available
-plugin. Speaker turns are assigned by total overlap, with earliest turn breaking
-ties. Built-in diarization backends are planned for v0.2.
+Install the lightweight isolated `sherpa-onnx` diarization backend (ONNX Runtime,
+no PyTorch required) and optionally pre-download its models (~35 MB total,
+selectively fetched without requiring a Hugging Face token):
+
+```sh
+asr-kit backend install sherpa-onnx --cpu
+asr-kit models pull sherpa-diarization          # optional: auto-downloads on first --diarize use
+asr-kit transcribe meeting.mp4 --diarize --num-speakers 2
+```
+
+- **Compatibility:** `--diarize` is opt-in and off by default. Transcript JSON
+  keeps the same v1.0 schema (`diarization` + per-segment `speaker`), and SRT /
+  VTT / TXT render `[SPEAKER_00]` prefixes (ordered by first appearance) unless
+  `--no-speaker-prefix` is passed.
+- **Model installation:** Both manual (`asr-kit models pull sherpa-diarization`)
+  and automatic on-first-use downloads are supported, sharing the same cache and
+  `--mirror` failover (`huggingface` → `hf-mirror` or custom URL).
+- **Audio handling & tuning:** Standard 16 kHz mono 16-bit PCM WAV files are
+  passed directly to the worker; other audio/video formats are converted to a
+  temporary 16 kHz mono WAV via FFmpeg. Tune clustering via config keys
+  (`diarization.model`, `diarization.cluster_threshold`,
+  `diarization.min_duration_on`, `diarization.min_duration_off`).
+- **Alignment:** Speaker turns are currently attributed at segment level by total
+  positive overlap (earliest turn breaks ties). Word-level timestamp alignment
+  and boundary re-splitting are planned as a follow-up.

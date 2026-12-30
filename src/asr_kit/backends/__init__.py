@@ -9,10 +9,12 @@ from .manager import (
     uninstall_backend,
     venv_python_path,
 )
-from .recipes import RECIPES, BackendRecipe
+from .recipes import ASR_RECIPES, RECIPES, BackendKind, BackendRecipe
 
 __all__ = [
+    "ASR_RECIPES",
     "RECIPES",
+    "BackendKind",
     "BackendRecipe",
     "BackendRuntime",
     "install_backend",

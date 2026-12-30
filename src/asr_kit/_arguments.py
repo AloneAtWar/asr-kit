@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import __version__
-from .backends import RECIPES
+from .backends import ASR_RECIPES, RECIPES
 from .engines import ASR_REGISTRY
 from .errors import ConfigError
 
@@ -64,7 +64,11 @@ def _transcribe(parser: argparse.ArgumentParser) -> None:
         help="Seconds to wait for the GPU lock",
     )
     parser.add_argument("--mirror", help=_MODEL_MIRROR)
-    parser.add_argument("--diarize", action="store_true", help="Requires a diarization plugin")
+    parser.add_argument(
+        "--diarize",
+        action="store_true",
+        help="Label speakers using a diarization backend (e.g. sherpa-onnx)",
+    )
     parser.add_argument("--diarize-backend", help="Registered speaker diarization plugin")
     for name, count in (("num", "Exact"), ("min", "Minimum"), ("max", "Maximum")):
         parser.add_argument(f"--{name}-speakers", type=int, help=f"{count} number of speakers")
@@ -151,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--force", action="store_true", help="Bypass cached release data")
     setup = commands.add_parser("setup", parents=[common], help="Configure backends and models")
     setup.add_argument(
-        "--backends", default=",".join(RECIPES), help="Comma-separated backend names"
+        "--backends", default=",".join(ASR_RECIPES), help="Comma-separated backend names"
     )
     setup.add_argument("--yes", action="store_true", help="Apply the plan without prompting")
     setup.add_argument("--zh-model", help="Choose the Chinese language model")
