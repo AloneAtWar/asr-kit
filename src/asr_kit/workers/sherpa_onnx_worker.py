@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import array
+import inspect
+import os
+import sys
 import time
 import wave
 from importlib import import_module
@@ -10,8 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import ConfigError, FallbackError
+from ..gpu import find_nvidia_lib_dirs, register_nvidia_dll_dirs
 from ..logging_utils import scrub
-from .protocol import worker_entrypoint
+from .protocol import worker_entrypoint, write_progress_atomic
 
 
 def _load_pcm16_mono_wav(path: Path, expected_rate: int = 16000) -> Any:
@@ -47,7 +51,7 @@ def _load_pcm16_mono_wav(path: Path, expected_rate: int = 16000) -> Any:
 def _build_diarizer(sherpa_onnx: Any, request: dict[str, Any], provider: str) -> Any:
     num_threads = max(1, int(request.get("num_threads", 2)))
     num_clusters = int(request.get("num_speakers", -1))
-    threshold = float(request.get("cluster_threshold", 0.5))
+    threshold = float(request.get("cluster_threshold", 0.65))
     min_on = float(request.get("min_duration_on", 0.3))
     min_off = float(request.get("min_duration_off", 0.5))
 
@@ -79,13 +83,54 @@ def _build_diarizer(sherpa_onnx: Any, request: dict[str, Any], provider: str) ->
     return sherpa_onnx.OfflineSpeakerDiarization(config)
 
 
+def _supports_callback(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (ValueError, TypeError):
+        return True
+    return "callback" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+
+
+def _register_cuda_dlls() -> None:
+    register_nvidia_dll_dirs()
+    if sys.platform == "win32":
+        dirs = [str(path) for path in find_nvidia_lib_dirs().values()]
+        if dirs:
+            os.environ["PATH"] = os.pathsep.join([*dirs, os.environ.get("PATH", "")])
+
+
 def _run_provider(sherpa_onnx: Any, request: dict[str, Any], provider: str) -> list[dict[str, Any]]:
     sd = _build_diarizer(sherpa_onnx, request, provider)
     expected_rate = int(getattr(sd, "sample_rate", 16000) or 16000)
     samples = _load_pcm16_mono_wav(Path(request["audio_path"]), expected_rate=expected_rate)
     if len(samples) == 0:
         return []
-    result = sd.process(samples)
+    progress_raw = request.get("progress_file")
+    progress_path = Path(progress_raw) if progress_raw else None
+    if progress_path is not None and _supports_callback(sd.process):
+        last_step = -1
+
+        def _on_progress(done: int, total: int) -> int:
+            nonlocal last_step
+            if total <= 0:
+                return 0
+            step = int(done * 20 // total)
+            if done == 1 or done >= total or step > last_step:
+                last_step = step
+                write_progress_atomic(
+                    progress_path,
+                    {
+                        "stage": "diarization",
+                        "progress": round(min(1.0, done / total), 4),
+                        "processed_chunks": int(done),
+                        "total_chunks": int(total),
+                    },
+                )
+            return 0
+
+        result = sd.process(samples, callback=_on_progress)
+    else:
+        result = sd.process(samples)
     ordered = (
         result.sort_by_start_time()
         if hasattr(result, "sort_by_start_time")
@@ -113,9 +158,11 @@ def _run_provider(sherpa_onnx: Any, request: dict[str, Any], provider: str) -> l
 
 def handle_request(request: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
-    sherpa_onnx = import_module("sherpa_onnx")
     requested = str(request.get("device", "auto"))
     try_cuda = requested == "cuda" or (requested == "auto" and bool(request.get("try_cuda")))
+    if try_cuda:
+        _register_cuda_dlls()
+    sherpa_onnx = import_module("sherpa_onnx")
     fallback: str | None = None
     actual_device = "cpu"
     if try_cuda:

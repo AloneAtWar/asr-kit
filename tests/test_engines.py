@@ -87,7 +87,7 @@ def test_local_engines_and_lid(tmp_path, media, monkeypatch, engine, device, acc
             )
             return {"language": "zh", "probability": 0.7}
         if engine == FunASREngine:
-            assert request["model"] == "paraformer-zh" and len(request["aux_repos"]) == 2
+            assert request["model"] == "paraformer-zh" and len(request["aux_repos"]) == 3
         else:
             assert request["model"] == "large-v3-turbo-ct2"
             assert request["batch_size"] == (4 if locked else 1)
@@ -201,7 +201,7 @@ def test_partial_cache_pulls_with_fallback_before_gpu_lock(monkeypatch, home, me
         assert gpu_lock_path(0, home.locks_dir).exists()
         assert env["HF_ENDPOINT"] == "https://huggingface.co"
         assert request["hub"] == "hf" and request["repo_id"] == "funasr/paraformer-zh"
-        assert request["aux_repos"] == ("funasr/fsmn-vad", "funasr/ct-punc")
+        assert request["aux_repos"] == ("funasr/fsmn-vad", "funasr/ct-punc", "funasr/fa-zh")
         return TranscriptDoc("zh").to_dict()
 
     monkeypatch.setattr(models_catalog, "run_cmd", download)

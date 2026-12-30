@@ -312,6 +312,38 @@ def test_diarizer_meta_and_warnings_propagate_and_skip_when_already_diarized(
     assert any("token=[redacted]" in w for w in result.warnings)
 
 
+def test_sherpa_uses_auto_device_when_asr_requests_cuda(monkeypatch, engines, media, tmp_path):
+    seen = {}
+
+    class FakeSherpa(Diarizer):
+        name = "sherpa-onnx"
+
+        def is_available(self):
+            return True
+
+        def diarize(self, audio_path, options):
+            seen["device"] = options.device
+            seen["threshold"] = options.cluster_threshold
+            seen["progress"] = options.progress_file
+            return [SpeakerTurn(0, 2, "SPEAKER_04")]
+
+    registry = PluginRegistry("diarizer")
+    registry.register("sherpa-onnx", lambda config: FakeSherpa())
+    monkeypatch.setattr(diarization, "DIARIZER_REGISTRY", registry)
+    progress = tmp_path / "prog.json"
+    opts = TranscribeOptions(
+        language="en",
+        device="cuda",
+        diarize=True,
+        cluster_threshold=0.7,
+        progress_file=progress,
+    )
+    result = router.transcribe_media(media, {}, options=opts, paths=HomePaths(tmp_path))
+    assert seen == {"device": "auto", "threshold": 0.7, "progress": progress}
+    assert result.doc.segments[0].speaker == "SPEAKER_00"
+    assert result.doc.diarization.speakers == ["SPEAKER_00"]
+
+
 def test_lid_respects_busy_device(engines, media, clip):
     engines["faster-whisper"].detect_language.side_effect = TransientError(
         "GPU busy", code="GPU_LOCKED"

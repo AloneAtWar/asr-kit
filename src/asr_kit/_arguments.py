@@ -73,6 +73,11 @@ def _transcribe(parser: argparse.ArgumentParser) -> None:
     for name, count in (("num", "Exact"), ("min", "Minimum"), ("max", "Maximum")):
         parser.add_argument(f"--{name}-speakers", type=int, help=f"{count} number of speakers")
     parser.add_argument(
+        "--cluster-threshold",
+        type=float,
+        help="Speaker clustering threshold when --num-speakers is unset",
+    )
+    parser.add_argument(
         "--no-speaker-prefix", action="store_true", help="Omit speaker labels in text and subtitles"
     )
 

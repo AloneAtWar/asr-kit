@@ -64,6 +64,7 @@ def test_empty_arguments_print_help(capsys):
                 "Exact number",
                 "Minimum number",
                 "Maximum number",
+                "Speaker clustering threshold",
                 "Omit speaker labels",
             ],
         ),

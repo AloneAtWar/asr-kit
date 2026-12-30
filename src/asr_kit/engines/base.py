@@ -49,6 +49,7 @@ class TranscribeOptions:
     num_speakers: int | None = None
     min_speakers: int | None = None
     max_speakers: int | None = None
+    cluster_threshold: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
     stream: bool = False
 
@@ -63,6 +64,13 @@ class TranscribeOptions:
             self.lock_timeout_sec
         ):
             raise ConfigError("Lock timeout must be a finite number.")
+        if self.cluster_threshold is not None and (
+            not isinstance(self.cluster_threshold, (int, float))
+            or isinstance(self.cluster_threshold, bool)
+            or not math.isfinite(self.cluster_threshold)
+            or self.cluster_threshold < 0
+        ):
+            raise ConfigError("cluster_threshold must be a non-negative finite number.")
         if self.batch_size != "auto":
             _, self.batch_size = recommend_cuda_params(None, batch_size=self.batch_size)
 
@@ -179,6 +187,7 @@ class LocalEngine(ASREngine):
             "min_silence_duration_ms": options.min_silence_duration_ms,
             "prompt": options.prompt,
             "hotwords": options.hotwords,
+            "word_timestamps": bool(options.diarize) and not detect,
             "progress_file": str(options.progress_file)
             if options.progress_file and not detect
             else None,

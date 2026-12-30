@@ -559,3 +559,118 @@ def test_sherpa_worker_empty_and_invalid_wav(tmp_path, monkeypatch):
             }
         )
     assert error.value.code == "INVALID_MEDIA"
+
+
+def test_sherpa_worker_progress_callback(tmp_path, monkeypatch):
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    wav = _make_wav(tmp_path / "sample.wav")
+    progress_file = tmp_path / "diar_progress.json"
+
+    class ProgressDiarizer:
+        sample_rate = 16000
+
+        def __init__(self, config):
+            self.config = config
+
+        def process(self, samples, callback=None):
+            if callback:
+                callback(1, 4)
+                callback(4, 4)
+            return [SimpleNamespace(start=0.0, end=1.0, speaker=0)]
+
+    module = SimpleNamespace(
+        OfflineSpeakerSegmentationPyannoteModelConfig=lambda **kw: SimpleNamespace(**kw),
+        OfflineSpeakerSegmentationModelConfig=lambda **kw: SimpleNamespace(**kw),
+        SpeakerEmbeddingExtractorConfig=lambda **kw: SimpleNamespace(**kw),
+        FastClusteringConfig=lambda **kw: SimpleNamespace(**kw),
+        OfflineSpeakerDiarizationConfig=lambda **kw: SimpleNamespace(**kw, validate=lambda: True),
+        OfflineSpeakerDiarization=ProgressDiarizer,
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", module)
+    reply = sherpa_worker.handle_request(
+        {
+            "audio_path": str(wav),
+            "segmentation_model": "seg.onnx",
+            "embedding_model": "emb.onnx",
+            "device": "cpu",
+            "progress_file": str(progress_file),
+        }
+    )
+    assert len(reply["turns"]) == 1
+    assert json.loads(progress_file.read_bytes()) == {
+        "stage": "diarization",
+        "progress": 1.0,
+        "processed_chunks": 4,
+        "total_chunks": 4,
+    }
+
+
+def test_whisper_word_timestamps_enabled_on_request(whisper, job):
+    runner = whisper.BatchedInferencePipeline.return_value
+    words = [
+        SimpleNamespace(start=0.0, end=0.5, word="Hello"),
+        SimpleNamespace(start=0.5, end=1.0, word=" world"),
+    ]
+    runner.transcribe.return_value = (
+        iter([SimpleNamespace(text=" Hello world ", start=0.0, end=1.0, words=words)]),
+        _info(),
+    )
+    result = fw.handle_request({**job, "word_timestamps": True})
+    assert runner.transcribe.call_args.kwargs["word_timestamps"] is True
+    assert result["segments"][0]["words"] == [
+        {"start_sec": 0.0, "end_sec": 0.5, "text": "Hello"},
+        {"start_sec": 0.5, "end_sec": 1.0, "text": " world"},
+    ]
+
+
+def test_funasr_vad_max_segment_and_fa_zh_forced_alignment(funasr, job, monkeypatch):
+    load_mod = SimpleNamespace(load_audio_text_image_video=lambda path, fs=16000: [0.0] * 160000)
+    monkeypatch.setitem(sys.modules, "funasr.utils.load_utils", load_mod)
+    asr_model = Mock()
+    asr_model.generate.return_value = [
+        {
+            "text": "你好\u3002AI很好\uff01",
+            "sentence_info": [
+                {"start": 1000, "end": 5000, "text": "你好AI很好", "timestamp": []},
+            ],
+        }
+    ]
+    fa_model = Mock()
+    fa_model.generate.return_value = [
+        {
+            "text": "你 好 AI 很 好",
+            "timestamp": [[0, 300], [300, 600], [700, 1100], [1100, 1400], [1400, 1700]],
+        }
+    ]
+    funasr.side_effect = [asr_model, fa_model]
+    job.update(
+        source="huggingface",
+        hub="hf",
+        repo_id="funasr/paraformer-zh",
+        aux_repos=["funasr/fsmn-vad", "funasr/ct-punc", "funasr/fa-zh"],
+        word_timestamps=True,
+    )
+    result = fun.handle_request(job)
+    assert funasr.call_args_list[0].kwargs["vad_kwargs"] == {"max_single_segment_time": 15000}
+    assert funasr.call_args_list[1].kwargs["model"] == "funasr/fa-zh"
+    segs = result["segments"]
+    assert [(s["text"], s["start_sec"], s["end_sec"]) for s in segs] == [
+        ("你好\u3002", 1.0, 1.6),
+        ("AI很好\uff01", 1.7, 2.7),
+    ]
+    assert [w["text"] for w in segs[1]["words"]] == ["AI", "很", "好\uff01"]
+
+
+def test_funasr_restores_punctuation_when_timestamps_missing_without_fa(funasr, job):
+    funasr.return_value.generate.return_value = [
+        {
+            "text": "第一句\uff0c第二句\u3002",
+            "sentence_info": [
+                {"start": 0, "end": 1000, "text": "第一句", "timestamp": []},
+                {"start": 1000, "end": 2000, "text": "第二句", "timestamp": []},
+            ],
+        }
+    ]
+    result = fun.handle_request(job)
+    assert [s["text"] for s in result["segments"]] == ["第一句\uff0c", "第二句\u3002"]
