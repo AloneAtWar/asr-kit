@@ -196,3 +196,8 @@ def test_catalog_browsing_survives_unknown_or_remote_models(invoke):
     invoke("config", "set", "routing.by_language.zh.model", "unknown")
     assert "Available to Download" in invoke("models", "list").out
     assert "Routes" in invoke("models", "info", "tiny").out
+
+
+def test_route_rejects_diarizer_models(invoke):
+    result = invoke("route", "set", "zh", "sherpa-diarization", "--json", code=2)
+    assert result["error"]["code"] == "MODEL_ENGINE_MISMATCH"

@@ -247,9 +247,12 @@ def test_no_engine_installed(engines, media, clip):
     clip.assert_not_called()
 
 
-def test_diarization_fails_before_asr(engines, media, clip):
+def test_diarization_fails_before_asr(monkeypatch, engines, media, clip, tmp_path):
+    monkeypatch.setattr(diarization, "resolve_backend_runtime", lambda *args, **kwargs: None)
     with pytest.raises(UnsupportedFeatureError) as error:
-        router.transcribe_media(media, {}, options=TranscribeOptions(diarize=True))
+        router.transcribe_media(
+            media, {}, options=TranscribeOptions(diarize=True), paths=HomePaths(tmp_path)
+        )
     assert error.value.code == "DIARIZATION_NOT_AVAILABLE"
     clip.assert_not_called()
     for instance in engines.values():
@@ -275,6 +278,38 @@ def test_registered_diarizer_labels_segments(monkeypatch, engines, media, tmp_pa
     result = router.transcribe_media(media, {}, options=opts, paths=HomePaths(tmp_path))
     assert result.doc.diarization.enabled and result.doc.diarization.backend == "example"
     assert result.doc.segments[0].speaker == "alice"
+
+
+def test_diarizer_meta_and_warnings_propagate_and_skip_when_already_diarized(
+    monkeypatch, engines, media, tmp_path
+):
+    class RichDiarizer(Diarizer):
+        name = "rich"
+
+        def __init__(self, config, *, paths=None, logger=None):
+            self.paths = paths
+            self.last_meta = {"diarization_elapsed_sec": 0.25}
+            self.last_warnings = ["token=secret warning"]
+
+        def is_available(self):
+            return True
+
+        def diarize(self, audio_path, options):
+            assert options.model == "custom-diar"
+            return [SpeakerTurn(0, 2, "SPEAKER_00")]
+
+    registry = PluginRegistry("diarizer")
+    registry.register("rich", RichDiarizer)
+    monkeypatch.setattr(diarization, "DIARIZER_REGISTRY", registry)
+    opts = TranscribeOptions(language="en", device="cpu", diarize=True)
+    result = router.transcribe_media(
+        media,
+        {"diarization": {"backend": "rich", "model": "custom-diar"}},
+        options=opts,
+        paths=HomePaths(tmp_path),
+    )
+    assert result.doc.runtime_meta["diarization_elapsed_sec"] == 0.25
+    assert any("token=[redacted]" in w for w in result.warnings)
 
 
 def test_lid_respects_busy_device(engines, media, clip):

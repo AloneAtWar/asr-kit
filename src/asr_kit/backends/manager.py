@@ -265,12 +265,13 @@ def list_backends(
 ) -> list[dict[str, Any]]:
     paths = paths or HomePaths()
     rows: list[dict[str, Any]] = []
-    for backend in RECIPES:
+    for backend, recipe in RECIPES.items():
         runtime = resolve_backend_runtime(backend, paths=paths)
         env_dir = _env_dir(paths, backend)
         rows.append(
             {
                 "backend": backend,
+                "kind": recipe.kind,
                 "installed": runtime is not None,
                 "mode": runtime.mode if runtime else "none",
                 "accelerator": runtime.accelerator if runtime else "unknown",
@@ -285,6 +286,7 @@ def list_backends(
     rows.append(
         {
             "backend": "cloud-asr",
+            "kind": "asr",
             "installed": present,
             "mode": "api",
             "accelerator": "unknown",

@@ -95,7 +95,16 @@ def transcribe_media(
     media = validate_media_file(media_path)
     opts = options or TranscribeOptions()
     paths = paths or HomePaths()
-    diarizer = resolve_diarizer(opts.diarize_backend, config) if opts.diarize else None
+    raw_diar_cfg = config.get("diarization")
+    diar_cfg: Mapping[str, Any] = raw_diar_cfg if isinstance(raw_diar_cfg, Mapping) else {}
+    diarize_backend = (
+        opts.diarize_backend if opts.diarize_backend is not None else diar_cfg.get("backend")
+    )
+    diarizer = (
+        resolve_diarizer(diarize_backend, config, paths=paths, logger=logger)
+        if opts.diarize
+        else None
+    )
     language = normalize_language(opts.language)
     routing = {**DEFAULT_CONFIG["routing"], **config.get("routing", {})}
     attempts: list[dict[str, Any]] = []
@@ -156,7 +165,7 @@ def transcribe_media(
             doc.detected_language = language
         if fallback := doc.runtime_meta.get("fallback_reason"):
             warnings.append(scrub(str(fallback)))
-        if diarizer:
+        if diarizer and not doc.diarization.enabled:
             turns = diarizer.diarize(
                 media,
                 DiarizerOptions(
@@ -164,10 +173,19 @@ def transcribe_media(
                     min_speakers=opts.min_speakers,
                     max_speakers=opts.max_speakers,
                     device=opts.device,
+                    device_index=opts.device_index,
+                    model=diar_cfg.get("model"),
+                    mirror=opts.mirror,
+                    lock_timeout_sec=opts.lock_timeout_sec,
+                    stream=opts.stream,
                     extra=opts.extra,
                 ),
             )
             assign_speakers_to_doc(doc, turns, backend=diarizer.name)
+            if meta := getattr(diarizer, "last_meta", None):
+                doc.runtime_meta.update(meta)
+            for warning in getattr(diarizer, "last_warnings", ()):
+                warnings.append(scrub(str(warning)))
         return TranscriptionResult(
             doc,
             name,

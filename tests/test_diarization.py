@@ -1,3 +1,4 @@
+import wave
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -5,25 +6,59 @@ import pytest
 
 from asr_kit import DiarizationMeta, TranscriptDoc, TranscriptSegment, UnsupportedFeatureError
 from asr_kit import diarization as diar
+from asr_kit.backends import BackendRuntime
+from asr_kit.config import HomePaths
 from asr_kit.diarization import (
     Diarizer,
     DiarizerOptions,
+    SherpaOnnxDiarizer,
     SpeakerTurn,
     assign_speakers_to_doc,
     resolve_diarizer,
 )
+from asr_kit.errors import ConfigError
 from asr_kit.registry import PluginRegistry
 
 
-@pytest.mark.parametrize("backend", [None, "future"])
-def test_no_builtin_diarizer(backend):
-    assert diar.DIARIZER_REGISTRY.names() == []
+def _write_pcm16_wav(path: Path, *, rate: int = 16000, channels: int = 1, frames: int = 160):
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(b"\x00\x00" * frames * channels)
+
+
+def _seed_sherpa_cache(paths: HomePaths) -> tuple[Path, Path]:
+    hub = paths.models_dir / "huggingface" / "hub"
+    seg_snap = (
+        hub / "models--csukuangfj--sherpa-onnx-pyannote-segmentation-3-0" / "snapshots" / "r1"
+    )
+    emb_snap = hub / "models--csukuangfj--speaker-embedding-models" / "snapshots" / "r1"
+    seg_snap.mkdir(parents=True)
+    emb_snap.mkdir(parents=True)
+    seg = seg_snap / "model.onnx"
+    emb = emb_snap / "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+    seg.write_bytes(b"seg")
+    emb.write_bytes(b"emb")
+    return seg, emb
+
+
+@pytest.mark.parametrize("backend", [None, "sherpa-onnx", "future"])
+def test_builtin_diarizer_unavailable_when_uninstalled(backend, tmp_path, monkeypatch):
+    monkeypatch.setattr(diar, "resolve_backend_runtime", lambda name, paths=None: None)
+    assert diar.DIARIZER_REGISTRY.names() == ["sherpa-onnx"]
     with pytest.raises(UnsupportedFeatureError) as error:
-        resolve_diarizer(backend, {})
+        resolve_diarizer(backend, {}, paths=HomePaths(tmp_path))
     assert error.value.code == "DIARIZATION_NOT_AVAILABLE"
     assert not error.value.retryable
     assert error.value.suggested_action
-    assert error.value.details == {"backend": backend, "available": []}
+    assert error.value.details == {
+        "backend": backend,
+        "available": [],
+        "registered": ["sherpa-onnx"],
+    }
+    if backend in (None, "sherpa-onnx"):
+        assert "asr-kit backend install sherpa-onnx" in error.value.suggested_action
 
 
 def test_extra_options_have_independent_defaults():
@@ -143,3 +178,124 @@ def test_nested_and_overlapping_turns():
     turns = [SpeakerTurn(0, 3, "A"), SpeakerTurn(2, 7, "B"), SpeakerTurn(4, 5, "C")]
     assign_speakers_to_doc(doc, turns, backend="fake")
     assert [seg.speaker for seg in doc.segments] == ["B", "A", "B"]
+
+
+@pytest.fixture
+def paths(tmp_path_factory):
+    # Keep cache paths short under Windows TEMP directories.
+    return HomePaths(tmp_path_factory.mktemp("d") / "h")
+
+
+def test_sherpa_diarizer_reuses_cached_model_and_direct_wav(paths, tmp_path, monkeypatch):
+    seg, emb = _seed_sherpa_cache(paths)
+    wav = tmp_path / "meeting.wav"
+    _write_pcm16_wav(wav)
+    runtime = BackendRuntime("sherpa-onnx", "isolated", Path("/venv/python"), "cpu")
+    monkeypatch.setattr(diar, "resolve_backend_runtime", lambda name, paths=None: runtime)
+    pull = Mock()
+    monkeypatch.setattr(diar, "pull_model", pull)
+    extract = Mock()
+    monkeypatch.setattr(diar, "extract_audio_wav", extract)
+    worker = Mock(
+        return_value={
+            "turns": [
+                {"start_sec": 0.0, "end_sec": 1.2, "speaker": "SPEAKER_00"},
+                {"start_sec": 1.3, "end_sec": 2.5, "speaker": "SPEAKER_01"},
+            ],
+            "actual_device": "cpu",
+            "elapsed_sec": 0.42,
+            "fallback_reason": None,
+        }
+    )
+    monkeypatch.setattr(diar, "run_worker", worker)
+
+    plugin = resolve_diarizer(None, {}, paths=paths)
+    assert isinstance(plugin, SherpaOnnxDiarizer)
+    turns = plugin.diarize(wav, DiarizerOptions(num_speakers=2, device="cpu"))
+    assert turns == [
+        SpeakerTurn(0.0, 1.2, "SPEAKER_00"),
+        SpeakerTurn(1.3, 2.5, "SPEAKER_01"),
+    ]
+    pull.assert_not_called()
+    extract.assert_not_called()
+    req = worker.call_args.args[2]
+    assert req["audio_path"] == str(wav)
+    assert req["segmentation_model"] == str(seg)
+    assert req["embedding_model"] == str(emb)
+    assert req["num_speakers"] == 2 and not req["try_cuda"]
+    assert worker.call_args.kwargs["env"]["HF_HUB_OFFLINE"] == "1"
+    assert plugin.last_meta["diarization_elapsed_sec"] == 0.42
+
+
+def test_sherpa_diarizer_auto_pulls_and_extracts_non_wav(paths, tmp_path, monkeypatch):
+    mp4 = tmp_path / "talk.mp4"
+    mp4.write_bytes(b"mp4-data")
+    runtime = BackendRuntime("sherpa-onnx", "isolated", Path("/venv/python"), "cpu")
+    monkeypatch.setattr(diar, "resolve_backend_runtime", lambda name, paths=None: runtime)
+
+    def fake_pull(alias, **kwargs):
+        _seed_sherpa_cache(paths)
+        return {
+            "alias": alias,
+            "source": "huggingface",
+            "repo_id": "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+            "endpoint": "https://hf-mirror.com",
+        }
+
+    pull = Mock(side_effect=fake_pull)
+    monkeypatch.setattr(diar, "pull_model", pull)
+
+    def fake_extract(src, dst, *, sample_rate=16000):
+        assert src == mp4 and sample_rate == 16000
+        _write_pcm16_wav(dst)
+        return dst
+
+    monkeypatch.setattr(diar, "extract_audio_wav", fake_extract)
+    worker = Mock(
+        return_value={
+            "turns": [{"start_sec": 0.0, "end_sec": 1.0, "speaker": "SPEAKER_00"}],
+            "actual_device": "cpu",
+            "elapsed_sec": 0.1,
+            "fallback_reason": "CUDA unavailable",
+        }
+    )
+    monkeypatch.setattr(diar, "run_worker", worker)
+
+    plugin = SherpaOnnxDiarizer({}, paths=paths)
+    turns = plugin.diarize(mp4, DiarizerOptions(min_speakers=2, max_speakers=4, mirror="hf-mirror"))
+    assert len(turns) == 1
+    pull.assert_called_once()
+    assert pull.call_args.kwargs["mirror"] == "hf-mirror"
+    req = worker.call_args.args[2]
+    assert req["num_speakers"] == -1
+    assert worker.call_args.kwargs["env"]["HF_ENDPOINT"] == "https://hf-mirror.com"
+    assert any("min/max speaker bounds" in w for w in plugin.last_warnings)
+    assert "CUDA unavailable" in plugin.last_warnings
+
+
+def test_sherpa_diarizer_speaker_bounds_validation(paths, tmp_path, monkeypatch):
+    _seed_sherpa_cache(paths)
+    wav = tmp_path / "a.wav"
+    _write_pcm16_wav(wav)
+    runtime = BackendRuntime("sherpa-onnx", "isolated", Path("/venv/python"), "cpu")
+    monkeypatch.setattr(diar, "resolve_backend_runtime", lambda name, paths=None: runtime)
+    worker = Mock(
+        return_value={
+            "turns": [],
+            "actual_device": "cpu",
+            "elapsed_sec": 0.05,
+            "fallback_reason": None,
+        }
+    )
+    monkeypatch.setattr(diar, "run_worker", worker)
+    plugin = SherpaOnnxDiarizer({}, paths=paths)
+
+    with pytest.raises(ConfigError):
+        plugin.diarize(wav, DiarizerOptions(num_speakers=0))
+    with pytest.raises(ConfigError):
+        plugin.diarize(wav, DiarizerOptions(min_speakers=4, max_speakers=2))
+
+    # Equal min and max maps directly to exact num_clusters with no warning.
+    plugin.diarize(wav, DiarizerOptions(min_speakers=3, max_speakers=3))
+    assert worker.call_args.args[2]["num_speakers"] == 3
+    assert not plugin.last_warnings

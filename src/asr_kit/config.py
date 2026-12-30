@@ -51,6 +51,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "model": "whisper-1",
         },
     },
+    "diarization": {
+        "backend": None,
+        "model": "sherpa-pyannote-3dspeaker",
+        "cluster_threshold": 0.5,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5,
+    },
     "update": {
         "enabled": True,
         "repo": "AloneAtWar/asr-kit",
@@ -197,6 +204,8 @@ def unknown_config_key_warning(key: str) -> str | None:
     """Suggest corrections without restricting aliases, engine options or language codes."""
     parts = _parts(key)
     if parts[0] == "model_aliases":
+        return None
+    if len(parts) >= 2 and parts[0] == "diarization":
         return None
     if len(parts) >= 3 and parts[0] == "engines" and parts[1] in DEFAULT_CONFIG["engines"]:
         return None

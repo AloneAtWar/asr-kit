@@ -17,7 +17,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from ._files import checked_subdir, is_link, managed_cache_size, tree_files
-from .backends import resolve_backend_runtime
+from .backends import RECIPES, resolve_backend_runtime
 from .config import MODEL_MIRRORS, HomePaths, validate_mirror, validate_mirror_url
 from .errors import ConfigError, TransientError
 from .logging_utils import StderrLogger, extract_error_summary, scrub
@@ -28,11 +28,15 @@ _HF = "https://huggingface.co"
 _MIRROR = "https://hf-mirror.com"
 
 
+RepoFiles = tuple[tuple[str, tuple[str, ...]], ...]
+
+
 @dataclass(frozen=True)
 class ModelSource:
     source: Source
     repo_id: str
     aux_repos: tuple[str, ...] = ()
+    repo_files: RepoFiles = ()
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class DownloadCandidate:
     repo_id: str
     aux_repos: tuple[str, ...]
     endpoint: str | None
+    repo_files: RepoFiles = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,7 @@ class ModelSpec:
     approx_size_mb: int = 0
     min_vram_mb: int = 0
     alt_sources: tuple[ModelSource, ...] = ()
+    repo_files: RepoFiles = ()
 
 
 _VAD = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"
@@ -125,11 +131,38 @@ BUILTIN_MODELS = (
             ModelSource("huggingface", "FunAudioLLM/SenseVoiceSmall", ("funasr/fsmn-vad",)),
         ),
     ),
+    ModelSpec(
+        "sherpa-pyannote-3dspeaker",
+        ("sherpa-diarization",),
+        "sherpa-onnx",
+        "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+        "huggingface",
+        ("multilingual",),
+        "Pyannote 3.0 segmentation + 3D-Speaker CAM++ zh/en embeddings (ONNX).",
+        ("csukuangfj/speaker-embedding-models",),
+        approx_size_mb=35,
+        min_vram_mb=0,
+        repo_files=(
+            ("csukuangfj/sherpa-onnx-pyannote-segmentation-3-0", ("model.onnx",)),
+            (
+                "csukuangfj/speaker-embedding-models",
+                ("3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",),
+            ),
+        ),
+    ),
 )
 
 
+def _files_for_repo(repo_files: RepoFiles, repo_id: str) -> tuple[str, ...]:
+    for repo, files in repo_files:
+        if repo == repo_id:
+            return files
+    return ()
+
+
 def all_model_sources(spec: ModelSpec) -> tuple[ModelSource, ...]:
-    return (ModelSource(spec.source, spec.repo_id, spec.aux_repos), *spec.alt_sources)
+    primary = ModelSource(spec.source, spec.repo_id, spec.aux_repos, spec.repo_files)
+    return (primary, *spec.alt_sources)
 
 
 def _normalized_endpoint(endpoint: str) -> str:
@@ -150,7 +183,9 @@ def download_candidates(spec: ModelSpec, *, mirror: str = "default") -> list[Dow
                 f"{spec.alias} has no Hugging Face repository for a custom mirror.",
                 code="INVALID_MIRROR",
             )
-        return [DownloadCandidate("custom", hf.source, hf.repo_id, hf.aux_repos, mirror)]
+        return [
+            DownloadCandidate("custom", hf.source, hf.repo_id, hf.aux_repos, mirror, hf.repo_files)
+        ]
 
     candidates = []
     if hf:
@@ -168,10 +203,14 @@ def download_candidates(spec: ModelSpec, *, mirror: str = "default") -> list[Dow
         for endpoint in dict.fromkeys(endpoints):
             label = {_HF: "huggingface", _MIRROR: "hf-mirror"}.get(endpoint, "HF_ENDPOINT")
             candidates.append(
-                DownloadCandidate(label, hf.source, hf.repo_id, hf.aux_repos, endpoint)
+                DownloadCandidate(
+                    label, hf.source, hf.repo_id, hf.aux_repos, endpoint, hf.repo_files
+                )
             )
     if ms:
-        primary = DownloadCandidate("modelscope", ms.source, ms.repo_id, ms.aux_repos, None)
+        primary = DownloadCandidate(
+            "modelscope", ms.source, ms.repo_id, ms.aux_repos, None, ms.repo_files
+        )
         if mirror in ("default", "modelscope"):
             candidates.insert(0, primary)
         else:
@@ -230,7 +269,7 @@ def _custom_spec(
         )
     if not source:
         source = "modelscope" if backend == "funasr" else "huggingface"
-    if source not in ("huggingface", "modelscope") or backend not in ("funasr", "faster-whisper"):
+    if source not in ("huggingface", "modelscope") or backend not in RECIPES:
         raise ConfigError("Unknown model source or engine.", code="INVALID_MODEL")
     aux = options.get("aux_repos", ())
     languages = options.get("languages", ())
@@ -239,6 +278,22 @@ def _custom_spec(
             raise ConfigError("Expected a list of model options.", code="INVALID_MODEL")
     for item in aux:
         _repo_parts(item)
+    raw_files = options.get("repo_files", {})
+    repo_files: list[tuple[str, tuple[str, ...]]] = []
+    if isinstance(raw_files, Mapping):
+        for r_id, patterns in raw_files.items():
+            if (
+                not isinstance(r_id, str)
+                or not isinstance(patterns, (tuple, list))
+                or not all(isinstance(p, str) and p.strip() for p in patterns)
+            ):
+                raise ConfigError(
+                    "Expected repo_files to map repos to file lists.", code="INVALID_MODEL"
+                )
+            _repo_parts(r_id)
+            repo_files.append((r_id, tuple(patterns)))
+    elif raw_files:
+        raise ConfigError("Expected repo_files to be a mapping.", code="INVALID_MODEL")
     return ModelSpec(
         alias,
         (),
@@ -248,6 +303,7 @@ def _custom_spec(
         tuple(languages),
         options.get("description", "Custom model repository."),
         tuple(aux),
+        repo_files=tuple(repo_files),
     )
 
 
@@ -307,7 +363,40 @@ def _repo_paths(repo_id: str, source: str, paths: HomePaths) -> Iterator[Path]:
         raise ConfigError(f"Unknown model source: {source}", code="INVALID_MODEL")
 
 
-def cached_repo_dir(repo_id: str, source: str, paths: HomePaths | None = None) -> Path | None:
+def _snapshot_dirs(cache_dir: Path) -> list[Path]:
+    snapshots = cache_dir / "snapshots"
+    if not snapshots.is_dir():
+        return []
+    ordered: list[Path] = []
+    ref = cache_dir / "refs" / "main"
+    if ref.is_file():
+        with suppress(OSError):
+            rev = ref.read_text(encoding="utf-8").strip()
+            candidate = snapshots / rev
+            if rev and candidate.is_dir() and candidate.parent == snapshots:
+                ordered.append(candidate)
+    others = sorted(
+        (p for p in snapshots.iterdir() if p.is_dir() and p not in ordered),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return [*ordered, *others]
+
+
+def _has_required_files(root: Path, required_files: tuple[str, ...]) -> bool:
+    return all(
+        (candidate := root / name).is_file() and candidate.suffix != ".incomplete"
+        for name in required_files
+    )
+
+
+def cached_repo_dir(
+    repo_id: str,
+    source: str,
+    paths: HomePaths | None = None,
+    *,
+    required_files: tuple[str, ...] = (),
+) -> Path | None:
     paths = paths or HomePaths()
     for path in _repo_paths(repo_id, source, paths):
         if not path.is_dir():
@@ -315,12 +404,46 @@ def cached_repo_dir(repo_id: str, source: str, paths: HomePaths | None = None) -
         checked_subdir(paths.models_dir, path)
         # Failed downloads can leave an empty snapshots/master or only a blobs directory.
         snapshots = path / "snapshots"
-        if (snapshots.is_dir() or (path / "blobs").is_dir()) and not any(
-            p.is_file() and p.suffix != ".incomplete" for p in snapshots.glob("*/*")
-        ):
+        if snapshots.is_dir() or (path / "blobs").is_dir():
+            if required_files:
+                if not any(
+                    _has_required_files(snap, required_files) for snap in _snapshot_dirs(path)
+                ):
+                    continue
+            elif not any(p.is_file() and p.suffix != ".incomplete" for p in snapshots.glob("*/*")):
+                continue
+        elif required_files and not _has_required_files(path, required_files):
             continue
         return path
     return None
+
+
+def _checked_cached_file(root: Path, candidate: Path) -> Path:
+    """Allow HF snapshot symlinks as long as the parent and resolved target stay inside root."""
+    checked_subdir(root, candidate.parent)
+    base = root.resolve(strict=True)
+    target = candidate.resolve(strict=True)
+    if not target.is_relative_to(base) or not target.is_file():
+        raise ConfigError(f"Unsafe cached model file: {candidate}", code="UNSAFE_PATH")
+    return candidate
+
+
+def resolve_cached_file(
+    repo_id: str, source: str, filename: str, paths: HomePaths | None = None
+) -> Path | None:
+    """Locate a specific file inside a cached repository snapshot or directory."""
+    paths = paths or HomePaths()
+    cache = cached_repo_dir(repo_id, source, paths, required_files=(filename,))
+    if cache is None:
+        return None
+    if (cache / "snapshots").is_dir():
+        for snap in _snapshot_dirs(cache):
+            candidate = snap / filename
+            if candidate.is_file() and candidate.suffix != ".incomplete":
+                return _checked_cached_file(paths.models_dir, candidate)
+        return None
+    candidate = cache / filename
+    return _checked_cached_file(paths.models_dir, candidate) if candidate.is_file() else None
 
 
 def resolve_cached_source(
@@ -330,10 +453,23 @@ def resolve_cached_source(
     paths = paths or HomePaths()
     partial = None
     for source in all_model_sources(spec):
-        cache = cached_repo_dir(source.repo_id, source.source, paths)
+        cache = cached_repo_dir(
+            source.repo_id,
+            source.source,
+            paths,
+            required_files=_files_for_repo(source.repo_files, source.repo_id),
+        )
         if cache is None:
             continue
-        if all(cached_repo_dir(repo, source.source, paths) for repo in source.aux_repos):
+        if all(
+            cached_repo_dir(
+                repo,
+                source.source,
+                paths,
+                required_files=_files_for_repo(source.repo_files, repo),
+            )
+            for repo in source.aux_repos
+        ):
             return source, cache, True
         if partial is None:
             partial = (source, cache, False)
@@ -349,10 +485,23 @@ def _model_info(spec: ModelSpec, paths: HomePaths) -> dict[str, Any]:
         auxiliary = [
             path
             for repo in source.aux_repos
-            if (path := cached_repo_dir(repo, source.source, paths)) is not None
+            if (
+                path := cached_repo_dir(
+                    repo,
+                    source.source,
+                    paths,
+                    required_files=_files_for_repo(source.repo_files, repo),
+                )
+            )
+            is not None
         ]
+    data = asdict(spec)
+    data.pop("repo_files", None)
+    for alt in data.get("alt_sources", ()):
+        if isinstance(alt, dict):
+            alt.pop("repo_files", None)
     return {
-        **asdict(spec),
+        **data,
         "installed": cache is not None,
         "cached_source": resolved[0].source if resolved else None,
         "cache_path": str(cache) if cache else None,
@@ -564,6 +713,7 @@ def remove_model(
 _DOWNLOAD = """
 import contextlib
 import json
+import os
 import sys
 
 with contextlib.redirect_stdout(sys.stderr):
@@ -571,7 +721,15 @@ with contextlib.redirect_stdout(sys.stderr):
         from huggingface_hub import snapshot_download
     else:
         from modelscope import snapshot_download
-    paths = [str(snapshot_download(repo)) for repo in sys.argv[3:]]
+    patterns = json.loads(os.environ.get("ASR_KIT_DOWNLOAD_PATTERNS", "{}"))
+    paths = [
+        str(
+            snapshot_download(repo, allow_patterns=patterns[repo])
+            if patterns.get(repo)
+            else snapshot_download(repo)
+        )
+        for repo in sys.argv[3:]
+    ]
 with open(sys.argv[2], "w", encoding="utf-8") as report:
     json.dump({"paths": paths}, report)
 """
@@ -587,6 +745,10 @@ def _download_candidate(
     if candidate.label == "custom":
         env.update(
             HF_HUB_DISABLE_XET="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_UPDATE_CHECK="1"
+        )
+    if candidate.repo_files:
+        env["ASR_KIT_DOWNLOAD_PATTERNS"] = json.dumps(
+            {repo: list(files) for repo, files in candidate.repo_files if files}
         )
     repos = [candidate.repo_id, *candidate.aux_repos]
     # A native library may write directly to stdout. Close the report before

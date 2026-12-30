@@ -38,13 +38,15 @@ def installer(monkeypatch):
 
 
 def test_recipes_and_python_path(paths):
-    assert set(RECIPES) == {"faster-whisper", "funasr"}
+    assert set(RECIPES) == {"faster-whisper", "funasr", "sherpa-onnx"}
     fast = RECIPES["faster-whisper"]
     assert fast.cpu_packages == ("faster-whisper>=1.1.0",)
     assert fast.cuda_packages == (*fast.cpu_packages, "nvidia-cublas-cu12", "nvidia-cudnn-cu12")
     assert not any("torch" in p for p in fast.cuda_packages)
+    assert fast.kind == "asr"
     fun = RECIPES["funasr"]
     assert fast.python_version == fun.python_version == "3.11"
+    assert fun.kind == "asr"
     assert (
         fun.cpu_packages
         == fun.cuda_packages
@@ -54,6 +56,18 @@ def test_recipes_and_python_path(paths):
             "funasr>=1.1.0",
             "modelscope>=1.18.0",
             "soundfile",
+            "huggingface-hub",
+        )
+    )
+    sherpa = RECIPES["sherpa-onnx"]
+    assert sherpa.kind == "diarizer" and sherpa.python_version == "3.11"
+    assert sherpa.import_name == "sherpa_onnx"
+    assert (
+        sherpa.cpu_packages
+        == sherpa.cuda_packages
+        == (
+            "sherpa-onnx>=1.10.0",
+            "numpy",
             "huggingface-hub",
         )
     )
@@ -291,11 +305,13 @@ def test_status_is_json_safe_and_never_contains_credentials(paths, installer, mo
     config = {"engines": {"cloud-asr": {"api_key_env": "CUSTOM_KEY"}}}
     rows = manager.list_backends(paths=paths, config=config)
     assert "do-not-leak" not in json.dumps(rows)
-    fast, fun, cloud = rows
-    assert fast["backend"] == "faster-whisper" and fast["installed"]
+    fast, fun, sherpa, cloud = rows
+    assert fast["backend"] == "faster-whisper" and fast["installed"] and fast["kind"] == "asr"
     assert fast["mode"] == "isolated" and fast["accelerator"] == "cpu"
     assert fast["env_size_bytes"] > 0
-    assert fun["mode"] == "none" and not fun["installed"]
-    assert cloud["mode"] == "api" and cloud["api_key_present"]
+    assert fun["mode"] == "none" and not fun["installed"] and fun["kind"] == "asr"
+    assert sherpa["backend"] == "sherpa-onnx" and not sherpa["installed"]
+    assert sherpa["kind"] == "diarizer"
+    assert cloud["mode"] == "api" and cloud["api_key_present"] and cloud["kind"] == "asr"
     monkeypatch.delenv("CUSTOM_KEY")
-    assert not manager.list_backends(paths=paths, config=config)[2]["api_key_present"]
+    assert not manager.list_backends(paths=paths, config=config)[-1]["api_key_present"]

@@ -30,7 +30,7 @@ def run_doctor(
         issues.append("Install ffprobe to measure media duration.")
     if not tools["uv"]:
         issues.append("Install uv to provision the recommended backend Python version.")
-    if not any(item["installed"] for item in backends):
+    if not any(item["installed"] for item in backends if item.get("kind", "asr") == "asr"):
         issues.append("Run asr-kit setup --yes or configure the cloud API key.")
     if locks["locked"]:
         issues.append("A GPU is busy. Wait for its owner or select --device cpu.")

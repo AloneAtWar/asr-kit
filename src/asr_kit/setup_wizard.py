@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import display
-from .backends import RECIPES
+from .backends import ASR_RECIPES, RECIPES
 from .config import MODEL_MIRRORS, HomePaths, set_config_value, validate_mirror, validate_mirror_url
 from .errors import ConfigError
 from .logging_utils import scrub
@@ -114,7 +114,7 @@ def _fallback(chain: list[str]) -> list[str]:
 
 
 def _local_chain(chain: list[str]) -> list[str]:
-    return [name for name in chain if name in RECIPES] or list(RECIPES)
+    return [name for name in chain if name in ASR_RECIPES] or list(ASR_RECIPES)
 
 
 def _pending(config: Mapping[str, Any], ready: set[str], paths: HomePaths) -> list[ModelSpec]:

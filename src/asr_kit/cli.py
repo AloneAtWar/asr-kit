@@ -167,6 +167,8 @@ def _transcribe(
         "diarization": doc.diarization.to_dict(),
     }
     summary = f"{result.engine} ({result.model}) · {doc.language} · {len(doc.segments)} segments"
+    if doc.diarization.enabled:
+        summary += f" · {len(doc.diarization.speakers)} speakers"
     if device := doc.runtime_meta.get("actual_device"):
         summary += f" · {device}"
     elapsed = doc.runtime_meta.get("elapsed_sec")

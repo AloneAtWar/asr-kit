@@ -136,3 +136,50 @@ def test_reject_hard_link_to_input(source, monkeypatch):
     monkeypatch.setattr(media, "run_cmd", pytest.fail)
     with pytest.raises(ConfigError, match="different path"):
         media.extract_audio_clip(source, destination)
+
+
+def test_is_pcm16_mono_wav_and_extract_audio_wav(source, monkeypatch, tmp_path):
+    import wave
+
+    good = tmp_path / "mono16k.wav"
+    with wave.open(str(good), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16)
+    stereo = tmp_path / "stereo.wav"
+    with wave.open(str(stereo), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 32)
+    assert media.is_pcm16_mono_wav(good, sample_rate=16000)
+    assert not media.is_pcm16_mono_wav(good, sample_rate=8000)
+    assert not media.is_pcm16_mono_wav(stereo, sample_rate=16000)
+    assert not media.is_pcm16_mono_wav(source, sample_rate=16000)
+
+    target = tmp_path / "full" / "audio.wav"
+    monkeypatch.setattr(media, "find_ffmpeg", lambda: "ffmpeg")
+
+    def run(args):
+        assert args == [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(source.resolve()),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            str(target),
+        ]
+        target.write_bytes(b"RIFF")
+        return CmdResult(0, "", "", args)
+
+    monkeypatch.setattr(media, "run_cmd", run)
+    assert media.extract_audio_wav(source, target) == target
