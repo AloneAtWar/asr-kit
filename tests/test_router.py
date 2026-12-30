@@ -247,9 +247,12 @@ def test_no_engine_installed(engines, media, clip):
     clip.assert_not_called()
 
 
-def test_diarization_fails_before_asr(engines, media, clip):
+def test_diarization_fails_before_asr(monkeypatch, engines, media, clip, tmp_path):
+    monkeypatch.setattr(diarization, "resolve_backend_runtime", lambda *args, **kwargs: None)
     with pytest.raises(UnsupportedFeatureError) as error:
-        router.transcribe_media(media, {}, options=TranscribeOptions(diarize=True))
+        router.transcribe_media(
+            media, {}, options=TranscribeOptions(diarize=True), paths=HomePaths(tmp_path)
+        )
     assert error.value.code == "DIARIZATION_NOT_AVAILABLE"
     clip.assert_not_called()
     for instance in engines.values():

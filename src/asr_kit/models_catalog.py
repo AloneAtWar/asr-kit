@@ -418,6 +418,16 @@ def cached_repo_dir(
     return None
 
 
+def _checked_cached_file(root: Path, candidate: Path) -> Path:
+    """Allow HF snapshot symlinks as long as the parent and resolved target stay inside root."""
+    checked_subdir(root, candidate.parent)
+    base = root.resolve(strict=True)
+    target = candidate.resolve(strict=True)
+    if not target.is_relative_to(base) or not target.is_file():
+        raise ConfigError(f"Unsafe cached model file: {candidate}", code="UNSAFE_PATH")
+    return candidate
+
+
 def resolve_cached_file(
     repo_id: str, source: str, filename: str, paths: HomePaths | None = None
 ) -> Path | None:
@@ -430,10 +440,10 @@ def resolve_cached_file(
         for snap in _snapshot_dirs(cache):
             candidate = snap / filename
             if candidate.is_file() and candidate.suffix != ".incomplete":
-                return checked_subdir(paths.models_dir, candidate)
+                return _checked_cached_file(paths.models_dir, candidate)
         return None
     candidate = cache / filename
-    return checked_subdir(paths.models_dir, candidate) if candidate.is_file() else None
+    return _checked_cached_file(paths.models_dir, candidate) if candidate.is_file() else None
 
 
 def resolve_cached_source(

@@ -942,3 +942,27 @@ def test_selective_repo_files_download_and_cache_resolution(paths, downloader):
         )
         == emb_file
     )
+
+
+def test_resolve_cached_file_allows_internal_hf_blob_symlinks_and_rejects_escape(paths, tmp_path):
+    hub = paths.models_dir / "huggingface" / "hub"
+    repo = hub / "models--org--diar"
+    blob = repo / "blobs" / "abc123"
+    snap = repo / "snapshots" / "rev1"
+    blob.parent.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    blob.write_bytes(b"onnx-data")
+    link = snap / "model.onnx"
+    try:
+        link.symlink_to(blob)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    assert catalog.resolve_cached_file("org/diar", "huggingface", "model.onnx", paths) == link
+
+    outside = tmp_path / "outside.onnx"
+    outside.write_bytes(b"escape")
+    bad = snap / "escape.onnx"
+    bad.symlink_to(outside)
+    with pytest.raises(ConfigError) as error:
+        catalog.resolve_cached_file("org/diar", "huggingface", "escape.onnx", paths)
+    assert error.value.code == "UNSAFE_PATH"
