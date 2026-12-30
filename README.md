@@ -454,7 +454,10 @@ asr-kit transcribe meeting.mp4 --diarize --num-speakers 2
 - **Alignment:** When word or character timestamps are available (`faster-whisper`
   enables `word_timestamps` automatically under `--diarize`, and `funasr`
   `paraformer-zh` uses native or `funasr/fa-zh` forced-alignment timestamps),
-  turns are aligned at word/character granularity with short-glitch smoothing
-  and split at speaker transitions. Engines without word timings fall back to
-  segment-level overlap attribution. Generic `SPEAKER_XX` IDs are renumbered
-  contiguously by first appearance in the final transcript.
+  turns are aligned at word/character granularity with short-glitch smoothing,
+  punctuation/pause boundary snapping and splitting at speaker transitions. In
+  auto-speaker mode, `sherpa-onnx` also runs a lightweight embedding-centroid
+  consolidation pass to merge fragmented same-speaker clusters on long
+  recordings and enforce `--max-speakers`. Engines without word timings fall
+  back to segment-level overlap attribution. Generic `SPEAKER_XX` IDs are
+  renumbered contiguously by first appearance in the final transcript.

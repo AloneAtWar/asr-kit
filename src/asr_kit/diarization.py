@@ -38,12 +38,19 @@ _LEADING_ATTACH_PUNCT = frozenset(
     "\uff0c\u3002\uff01\uff1f\uff1b\uff1a\u3001,.!?;:\u2026\u2014\u2013~"
     "\u201d\u2019\u300b\u300d\u300f\uff09\u3011)]}"
 )
+_SNAP_SENTENCE_PUNCT = ("\u3002", "\uff01", "\uff1f", "!", "?")
+_SNAP_CLAUSE_PUNCT = ("\uff0c", "\u3001", ",", ";", "\uff1b", ":", "\uff1a")
 _NEAREST_TURN_MAX_GAP_SEC = 1.5
 _GLITCH_MAX_SEC = 0.45
 _GLITCH_MAX_CHARS = 3
 _EDGE_GLITCH_MAX_SEC = 0.25
 _EDGE_GLITCH_MAX_CHARS = 2
 _EDGE_MAIN_MIN_SEC = 1.0
+_SNAP_PAUSE_SEC = 0.25
+_SNAP_WINDOW_SEC = 0.35
+_SNAP_MAX_TOKENS = 4
+_SNAP_EDGE_MAX_SEC = 0.45
+_SNAP_EDGE_MAX_CHARS = 3
 
 
 @dataclass
@@ -228,9 +235,9 @@ class SherpaOnnxDiarizer(Diarizer):
             num_clusters = minimum
         else:
             num_clusters = -1
-            if minimum is not None or maximum is not None:
+            if minimum is not None:
                 warning = (
-                    "sherpa-onnx fast clustering does not enforce min/max speaker bounds "
+                    "sherpa-onnx fast clustering does not enforce --min-speakers "
                     "without --num-speakers; using cluster_threshold instead."
                 )
                 self.last_warnings.append(warning)
@@ -278,6 +285,7 @@ class SherpaOnnxDiarizer(Diarizer):
                 "device": device,
                 "try_cuda": try_cuda,
                 "num_speakers": num_clusters,
+                "max_speakers": maximum if num_clusters == -1 else None,
                 "cluster_threshold": threshold,
                 "min_duration_on": min_on,
                 "min_duration_off": min_off,
@@ -509,6 +517,98 @@ def _smooth_word_speakers(
     return result
 
 
+def _snap_speaker_boundaries(
+    words: Sequence[WordTiming], labels: list[str | None]
+) -> list[str | None]:
+    """Snap mid-clause speaker transitions to nearby punctuation or pauses within +/-0.35s."""
+    result = list(labels)
+    total = len(words)
+    if total < 2:
+        return result
+
+    for _ in range(2):
+        runs = _word_runs(result)
+        if len(runs) < 2:
+            break
+        changed = False
+        for idx in range(len(runs) - 1):
+            prev_spk, p_start, p_end = runs[idx]
+            next_spk, n_start, n_end = runs[idx + 1]
+            if prev_spk is None or next_spk is None or p_end != n_start:
+                continue
+            split = p_end
+            prev_text = words[split - 1].text.rstrip()
+            gap = words[split].start_sec - words[split - 1].end_sec
+            if (
+                prev_text.endswith(_SNAP_SENTENCE_PUNCT)
+                or prev_text.endswith(_SNAP_CLAUSE_PUNCT)
+                or gap >= _SNAP_PAUSE_SEC
+            ):
+                continue
+
+            split_sec = 0.5 * (words[split - 1].end_sec + words[split].start_sec)
+            candidates: list[tuple[int, float, int]] = []
+            lo = max(p_start, split - _SNAP_MAX_TOKENS)
+            hi = min(n_end, split + _SNAP_MAX_TOKENS)
+            for cand in range(lo, hi + 1):
+                if cand == split:
+                    continue
+                if cand == p_start:
+                    if p_start != 0:
+                        continue
+                    p_dur = words[p_end - 1].end_sec - words[p_start].start_sec
+                    n_dur = words[n_end - 1].end_sec - words[n_start].start_sec
+                    p_chars = sum(_alnum_count(words[i].text) for i in range(p_start, p_end))
+                    if (
+                        p_dur <= _SNAP_EDGE_MAX_SEC
+                        and p_chars <= _SNAP_EDGE_MAX_CHARS
+                        and n_dur >= 0.5
+                    ):
+                        dist = abs(words[p_start].start_sec - split_sec)
+                        if dist <= _SNAP_EDGE_MAX_SEC:
+                            candidates.append((2, dist, cand))
+                    continue
+                if cand == n_end:
+                    if n_end != total:
+                        continue
+                    n_dur = words[n_end - 1].end_sec - words[n_start].start_sec
+                    p_dur = words[p_end - 1].end_sec - words[p_start].start_sec
+                    n_chars = sum(_alnum_count(words[i].text) for i in range(n_start, n_end))
+                    if (
+                        n_dur <= _SNAP_EDGE_MAX_SEC
+                        and n_chars <= _SNAP_EDGE_MAX_CHARS
+                        and p_dur >= 0.5
+                    ):
+                        dist = abs(words[n_end - 1].end_sec - split_sec)
+                        if dist <= _SNAP_EDGE_MAX_SEC:
+                            candidates.append((2, dist, cand))
+                    continue
+                cand_sec = 0.5 * (words[cand - 1].end_sec + words[cand].start_sec)
+                dist = abs(cand_sec - split_sec)
+                if dist > _SNAP_WINDOW_SEC:
+                    continue
+                c_text = words[cand - 1].text.rstrip()
+                c_gap = words[cand].start_sec - words[cand - 1].end_sec
+                if c_text.endswith(_SNAP_SENTENCE_PUNCT) or c_gap >= _SNAP_PAUSE_SEC:
+                    candidates.append((0, dist, cand))
+                elif c_text.endswith(_SNAP_CLAUSE_PUNCT):
+                    candidates.append((1, dist, cand))
+            if not candidates:
+                continue
+            best = min(candidates)[2]
+            if best < split:
+                for pos in range(best, split):
+                    result[pos] = next_spk
+            else:
+                for pos in range(split, best):
+                    result[pos] = prev_spk
+            changed = True
+            break
+        if not changed:
+            break
+    return result
+
+
 def _split_segment_by_words(
     segment: TranscriptSegment, ordered: Sequence[SpeakerTurn]
 ) -> list[TranscriptSegment]:
@@ -516,7 +616,7 @@ def _split_segment_by_words(
     raw_labels = [
         _speaker_for_span(w.start_sec, w.end_sec, ordered, allow_nearest=True) for w in words
     ]
-    labels = _smooth_word_speakers(words, raw_labels)
+    labels = _snap_speaker_boundaries(words, _smooth_word_speakers(words, raw_labels))
     runs = _word_runs(labels)
     if len(runs) <= 1:
         segment.speaker = runs[0][0] if runs else None

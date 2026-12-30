@@ -674,3 +674,81 @@ def test_funasr_restores_punctuation_when_timestamps_missing_without_fa(funasr, 
     ]
     result = fun.handle_request(job)
     assert [s["text"] for s in result["segments"]] == ["第一句\uff0c", "第二句\u3002"]
+
+
+def test_sherpa_centroid_consolidation_merges_duplicates_tails_and_respects_max_speakers():
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    # Two distinct speakers A=[1,0,0], B=[0,1,0], duplicate A2=[0.95,0.31,0] (sim 0.95),
+    # tiny tail T=[0.4,0.9,0.1] (dur 4s out of 1000s -> <1% and <15s, sim 0.90 to B),
+    # plus third speaker C=[0,0,1] (dur 200s).
+    centroids = {
+        "S0": [1.0, 0.0, 0.0],
+        "S1": [0.95, 0.3122, 0.0],
+        "S2": [0.0, 1.0, 0.0],
+        "S3": [0.0, 0.0, 1.0],
+        "S4": [0.35, 0.60, 0.72],
+    }
+    # Normalize all vectors
+    centroids = {k: sherpa_worker._normalize_vec(v) for k, v in centroids.items()}
+    durations = {"S0": 500.0, "S1": 120.0, "S2": 400.0, "S3": 200.0, "S4": 4.0}
+    mapping = sherpa_worker._consolidate_cluster_map(centroids, durations, merge_sim=0.65)
+    # S1 merges into S0 (high sim), S4 tail merges into closest major (S3), leaving 3 speakers.
+    assert mapping["S1"] == mapping["S0"]
+    assert mapping["S4"] == mapping["S3"]
+    assert len(set(mapping.values())) == 3
+
+    # Enforcing max_speakers=2 merges down to 2 speakers.
+    capped = sherpa_worker._consolidate_cluster_map(
+        centroids, durations, merge_sim=0.65, max_speakers=2
+    )
+    assert len(set(capped.values())) == 2
+
+
+def test_sherpa_worker_runs_centroid_consolidation_in_auto_mode(tmp_path, monkeypatch):
+    from asr_kit.workers import sherpa_onnx_worker as sherpa_worker
+
+    # 4 seconds of audio so 1.0s turns have >= 0.4s samples.
+    wav = _make_wav(tmp_path / "sample.wav", frames=b"\x00\x00" * 16000 * 4)
+    segments = [
+        SimpleNamespace(start=0.0, end=1.2, speaker=0),
+        SimpleNamespace(start=1.3, end=2.5, speaker=1),
+        SimpleNamespace(start=2.6, end=3.8, speaker=2),
+    ]
+
+    class FakeExtractor:
+        def __init__(self, cfg):
+            self.calls = 0
+
+        def create_stream(self):
+            return SimpleNamespace(
+                samples=None,
+                accept_waveform=lambda sr, arr: None,
+                input_finished=lambda: None,
+            )
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            # Cluster 0 and Cluster 2 are the same speaker; Cluster 1 is different.
+            vecs = [[1.0, 0.0], [0.0, 1.0], [0.99, 0.1]]
+            vec = vecs[self.calls % len(vecs)]
+            self.calls += 1
+            return vec
+
+    _fake_sherpa_module(monkeypatch, segments)
+    monkeypatch.setattr(
+        sys.modules["sherpa_onnx"], "SpeakerEmbeddingExtractor", FakeExtractor, raising=False
+    )
+    reply = sherpa_worker.handle_request(
+        {
+            "audio_path": str(wav),
+            "segmentation_model": "seg.onnx",
+            "embedding_model": "emb.onnx",
+            "device": "cpu",
+            "num_speakers": -1,
+        }
+    )
+    # Cluster 0 and 2 merge into SPEAKER_00; Cluster 1 stays SPEAKER_01.
+    assert [t["speaker"] for t in reply["turns"]] == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"]

@@ -269,8 +269,9 @@ def test_sherpa_diarizer_auto_pulls_and_extracts_non_wav(paths, tmp_path, monkey
     assert pull.call_args.kwargs["mirror"] == "hf-mirror"
     req = worker.call_args.args[2]
     assert req["num_speakers"] == -1
+    assert req["max_speakers"] == 4
     assert worker.call_args.kwargs["env"]["HF_ENDPOINT"] == "https://hf-mirror.com"
-    assert any("min/max speaker bounds" in w for w in plugin.last_warnings)
+    assert any("--min-speakers" in w for w in plugin.last_warnings)
     assert "CUDA unavailable" in plugin.last_warnings
 
 
@@ -386,3 +387,61 @@ def test_generic_speaker_renumbering_preserves_custom_names():
     )
     assert [s.speaker for s in doc.segments] == ["SPEAKER_00", "SPEAKER_01"]
     assert doc.diarization.speakers == ["SPEAKER_00", "SPEAKER_01"]
+
+
+def test_boundary_snapping_aligns_mid_word_splits_to_nearby_punctuation():
+    # Raw turn boundary lands between "十" and "分" at 1.0s, while the comma is at 1.25s.
+    words = [
+        WordTiming(0.0, 0.25, "给"),
+        WordTiming(0.25, 0.50, "节"),
+        WordTiming(0.50, 0.75, "目"),
+        WordTiming(0.75, 0.90, "打"),
+        WordTiming(0.90, 1.00, "十"),
+        WordTiming(1.00, 1.12, "分"),
+        WordTiming(1.12, 1.25, "啊\uff0c"),
+        WordTiming(1.26, 1.50, "他"),
+        WordTiming(1.50, 1.75, "也"),
+        WordTiming(1.75, 2.00, "打"),
+        WordTiming(2.00, 2.25, "十"),
+        WordTiming(2.25, 2.50, "分\u3002"),
+    ]
+    doc = TranscriptDoc(
+        "zh",
+        segments=[
+            TranscriptSegment(1, 0.0, 2.5, "给节目打十分啊\uff0c他也打十分\u3002", words=words)
+        ],
+    )
+    turns = [
+        SpeakerTurn(0.0, 1.0, "SPEAKER_00"),
+        SpeakerTurn(1.0, 2.5, "SPEAKER_01"),
+    ]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.speaker, s.text) for s in doc.segments] == [
+        ("SPEAKER_00", "给节目打十分啊\uff0c"),
+        ("SPEAKER_01", "他也打十分\u3002"),
+    ]
+
+
+def test_boundary_snapping_does_not_shift_far_away_punctuation():
+    # Comma is 1.0s earlier (> 0.35s snap window), so true unpunctuated speaker switch stays put.
+    words = [
+        WordTiming(0.0, 0.4, "灯"),
+        WordTiming(0.4, 0.8, "火\uff0c"),
+        WordTiming(0.9, 1.2, "明"),
+        WordTiming(1.2, 1.5, "明"),
+        WordTiming(1.5, 1.8, "暗"),
+        WordTiming(1.8, 2.0, "暗"),
+        WordTiming(2.1, 2.4, "和"),
+        WordTiming(2.4, 2.7, "你"),
+        WordTiming(2.7, 3.0, "们\u3002"),
+    ]
+    doc = TranscriptDoc(
+        "zh",
+        segments=[TranscriptSegment(1, 0.0, 3.0, "灯火\uff0c明明暗暗和你们\u3002", words=words)],
+    )
+    turns = [SpeakerTurn(0.0, 2.05, "SPEAKER_00"), SpeakerTurn(2.05, 3.1, "SPEAKER_01")]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.speaker, s.text) for s in doc.segments] == [
+        ("SPEAKER_00", "灯火\uff0c明明暗暗"),
+        ("SPEAKER_01", "和你们\u3002"),
+    ]
