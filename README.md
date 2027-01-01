@@ -228,7 +228,7 @@ for accepted arguments.
 | Files | `-f/--format CSV` can repeat. Default `json,srt`. Also supports `vtt,txt`. `-o/--out-dir DIR` defaults to the source directory. `--output-stem NAME` replaces the source stem. |
 | Progress | `--progress-file PATH` receives atomic JSON with `progress` from 0 to 1 and `segment_count` for local transcription. When duration is known, `current_seconds` and `total_seconds` show the position in the recording. Use a distinct path per job. |
 | Models | `--mirror default/huggingface/hf/hf-mirror/modelscope` or a custom Hugging Face HTTP(S) endpoint. |
-| Speakers | `--diarize`, `--diarize-backend NAME`, `--num-speakers N`, `--min-speakers N` and `--max-speakers N` enable speaker labeling (built-in `sherpa-onnx` backend or a custom plugin). `--no-speaker-prefix` hides labels in text and subtitles while preserving JSON. |
+| Speakers | `--diarize`, `--diarize-backend NAME`, `--num-speakers N`, `--min-speakers N`, `--max-speakers N` and `--cluster-threshold FLOAT` enable speaker labeling (built-in `sherpa-onnx` backend or a custom plugin). `--no-speaker-prefix` hides labels in text and subtitles while preserving JSON. |
 
 Existing output files with the chosen names are replaced atomically, one file at a
 time. Use a unique output directory or stem for concurrent jobs on the same media.
@@ -445,9 +445,19 @@ asr-kit transcribe meeting.mp4 --diarize --num-speakers 2
   `--mirror` failover (`huggingface` → `hf-mirror` or custom URL).
 - **Audio handling & tuning:** Standard 16 kHz mono 16-bit PCM WAV files are
   passed directly to the worker; other audio/video formats are converted to a
-  temporary 16 kHz mono WAV via FFmpeg. Tune clustering via config keys
-  (`diarization.model`, `diarization.cluster_threshold`,
-  `diarization.min_duration_on`, `diarization.min_duration_off`).
-- **Alignment:** Speaker turns are currently attributed at segment level by total
-  positive overlap (earliest turn breaks ties). Word-level timestamp alignment
-  and boundary re-splitting are planned as a follow-up.
+  temporary 16 kHz mono WAV via FFmpeg. Tune clustering via `--cluster-threshold`
+  (default `0.65`) or config keys (`diarization.model`,
+  `diarization.cluster_threshold`, `diarization.min_duration_on`,
+  `diarization.min_duration_off`, `diarization.num_threads`). Because
+  `sherpa-onnx` offline diarization runs unbatched, it executes on multi-threaded
+  CPU by default even when ASR uses CUDA.
+- **Alignment:** When word or character timestamps are available (`faster-whisper`
+  enables `word_timestamps` automatically under `--diarize`, and `funasr`
+  `paraformer-zh` uses native or `funasr/fa-zh` forced-alignment timestamps),
+  turns are aligned at word/character granularity with short-glitch smoothing,
+  punctuation/pause boundary snapping and splitting at speaker transitions. In
+  auto-speaker mode, `sherpa-onnx` also runs a lightweight embedding-centroid
+  consolidation pass to merge fragmented same-speaker clusters on long
+  recordings and enforce `--max-speakers`. Engines without word timings fall
+  back to segment-level overlap attribution. Generic `SPEAKER_XX` IDs are
+  renumbered contiguously by first appearance in the final transcript.

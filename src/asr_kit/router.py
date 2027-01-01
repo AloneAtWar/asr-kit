@@ -166,17 +166,22 @@ def transcribe_media(
         if fallback := doc.runtime_meta.get("fallback_reason"):
             warnings.append(scrub(str(fallback)))
         if diarizer and not doc.diarization.enabled:
+            diar_device = diar_cfg.get("device") or (
+                "auto" if diarizer.name == "sherpa-onnx" and opts.device == "cuda" else opts.device
+            )
             turns = diarizer.diarize(
                 media,
                 DiarizerOptions(
                     num_speakers=opts.num_speakers,
                     min_speakers=opts.min_speakers,
                     max_speakers=opts.max_speakers,
-                    device=opts.device,
+                    cluster_threshold=opts.cluster_threshold,
+                    device=str(diar_device),
                     device_index=opts.device_index,
                     model=diar_cfg.get("model"),
                     mirror=opts.mirror,
                     lock_timeout_sec=opts.lock_timeout_sec,
+                    progress_file=opts.progress_file,
                     stream=opts.stream,
                     extra=opts.extra,
                 ),

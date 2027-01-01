@@ -10,6 +10,28 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 
 
+@dataclass(frozen=True)
+class WordTiming:
+    start_sec: float
+    end_sec: float
+    text: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_sec": self.start_sec,
+            "end_sec": self.end_sec,
+            "text": self.text,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WordTiming:
+        return cls(
+            start_sec=float(data["start_sec"]),
+            end_sec=float(data["end_sec"]),
+            text=str(data["text"]),
+        )
+
+
 @dataclass
 class TranscriptSegment:
     id: int
@@ -17,18 +39,35 @@ class TranscriptSegment:
     end_sec: float
     text: str
     speaker: str | None = None
+    words: list[WordTiming] = field(default_factory=list, repr=False, compare=False)
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, include_words: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": self.id,
+            "start_sec": self.start_sec,
+            "end_sec": self.end_sec,
+            "text": self.text,
+            "speaker": self.speaker,
+        }
+        if include_words and self.words:
+            payload["words"] = [word.to_dict() for word in self.words]
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TranscriptSegment:
+        raw_words = data.get("words")
+        words = (
+            [WordTiming.from_dict(item) for item in raw_words if isinstance(item, Mapping)]
+            if isinstance(raw_words, list)
+            else []
+        )
         return cls(
             id=int(data["id"]),
             start_sec=float(data["start_sec"]),
             end_sec=float(data["end_sec"]),
             text=str(data["text"]),
             speaker=data.get("speaker"),
+            words=words,
         )
 
 
@@ -79,7 +118,7 @@ class TranscriptDoc:
         texts = (segment.text.strip() for segment in self.segments)
         return "\n".join(text for text in texts if text)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_words: bool = False) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "language": self.language,
@@ -92,7 +131,7 @@ class TranscriptDoc:
             "coverage_ratio": self.coverage_ratio,
             "diarization": self.diarization.to_dict(),
             "runtime_meta": deepcopy(self.runtime_meta),
-            "segments": [segment.to_dict() for segment in self.segments],
+            "segments": [segment.to_dict(include_words=include_words) for segment in self.segments],
         }
 
     @classmethod

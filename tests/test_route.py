@@ -13,6 +13,8 @@ def test_route_and_catalog_use_complete_hf_set(invoke, home):
         (cache / f"models--{repo}").mkdir(parents=True)
     assert not invoke("route", "show", "--json")["data"]["routes"][0]["model_cached"]
     (cache / "models--funasr--ct-punc").mkdir()
+    assert not invoke("route", "show", "--json")["data"]["routes"][0]["model_cached"]
+    (cache / "models--funasr--fa-zh").mkdir()
     assert invoke("route", "show", "--json")["data"]["routes"][0]["model_cached"]
     assert "cached" in next(
         line for line in invoke("route", "show").out.splitlines() if line.startswith("zh")

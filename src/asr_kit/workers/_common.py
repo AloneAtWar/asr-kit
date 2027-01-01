@@ -60,4 +60,4 @@ def finish(
         **metadata,
     }
     progress(request, 1.0, len(doc.segments), total_seconds=duration)
-    return doc.to_dict()
+    return doc.to_dict(include_words=bool(request.get("word_timestamps")))

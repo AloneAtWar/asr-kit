@@ -69,7 +69,9 @@ def test_builtin_models_and_case_insensitive_aliases():
     )
     assert para.alt_sources == (
         catalog.ModelSource(
-            "huggingface", "funasr/paraformer-zh", ("funasr/fsmn-vad", "funasr/ct-punc")
+            "huggingface",
+            "funasr/paraformer-zh",
+            ("funasr/fsmn-vad", "funasr/ct-punc", "funasr/fa-zh"),
         ),
     )
     assert sense.alt_sources == (
@@ -287,6 +289,7 @@ def test_auxiliary_and_total_sizes_deduplicate_across_repos(paths):
     assert not partial["aux_installed"] and partial["aux_size_bytes"] == 3
     punc = _link_weights(hub, "funasr/ct-punc", shared)
     (punc / "config.json").write_bytes(b"{}")
+    _link_weights(hub, "funasr/fa-zh", shared)
     _link_weights(hub, "FunAudioLLM/SenseVoiceSmall", weights)
     para, sense = catalog.list_models(paths=paths, installed_only=True)
     assert para["size_bytes"] == sense["size_bytes"] == 5
@@ -400,6 +403,7 @@ def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
     assert catalog.resolve_cached_source(para, paths) == (para.alt_sources[0], primary, False)
     assert catalog.resolve_cached_source(sense, paths) == (sense.alt_sources[0], other, True)
     punc = _hf_cache(paths, "funasr/ct-punc")
+    fa = _hf_cache(paths, "funasr/fa-zh")
     rows = catalog.list_models(paths=paths, installed_only=True)
     assert [row["alias"] for row in rows] == ["paraformer-zh", "sensevoice-small"]
     assert len(catalog.list_models(paths=paths)) == 9
@@ -409,8 +413,14 @@ def test_hf_variants_keep_catalog_identity_and_shared_aux(paths):
         assert row["installed"] and row["aux_installed"]
         assert row["cache_path"] == str(cache) and row["size_bytes"] == 8
     result = catalog.remove_model("paraformer-zh", paths=paths)
-    assert result["removed_aux"] == ["funasr/ct-punc"]
-    assert not primary.exists() and other.exists() and vad.exists() and not punc.exists()
+    assert result["removed_aux"] == ["funasr/ct-punc", "funasr/fa-zh"]
+    assert (
+        not primary.exists()
+        and other.exists()
+        and vad.exists()
+        and not punc.exists()
+        and not fa.exists()
+    )
     result = catalog.remove_model("sensevoice-small", paths=paths)
     assert result["removed_aux"] == ["funasr/fsmn-vad"]
     assert not other.exists() and not vad.exists()
@@ -507,6 +517,7 @@ def test_prefer_complete_source_and_remove_both(paths):
     assert catalog.resolve_cached_source(spec, paths) == (ms, primary, False)
     _cache(root / ms.aux_repos[0])
     _hf_cache(paths, hf.aux_repos[1])
+    _hf_cache(paths, hf.aux_repos[2])
     assert not catalog.get_model_info(spec.alias, paths=paths)["aux_installed"]
     _hf_cache(paths, hf.aux_repos[0])
     assert catalog.resolve_cached_source(spec, paths) == (hf, alternate, True)
@@ -515,7 +526,7 @@ def test_prefer_complete_source_and_remove_both(paths):
     result = catalog.remove_model(spec.alias, paths=paths)
     assert result["cache_paths"] == [str(primary), str(alternate)]
     assert result["removed_aux"] == [*ms.aux_repos, *hf.aux_repos]
-    assert result["reclaimed_bytes"] == 48 and result["pruned_blobs"] == 0
+    assert result["reclaimed_bytes"] == 56 and result["pruned_blobs"] == 0
     assert not primary.exists() and not alternate.exists()
     assert not any((root / repo).exists() for repo in ms.aux_repos)
 
@@ -792,7 +803,12 @@ def test_ms_gateway_error_then_hf_success(paths, monkeypatch, downloader):
             return CmdResult(1, "", GATEWAY, argv)
         assert env["HF_ENDPOINT"] == HF
         assert env["HF_HUB_CACHE"] == env["HUGGINGFACE_HUB_CACHE"]
-        assert argv[5:] == ["funasr/paraformer-zh", "funasr/fsmn-vad", "funasr/ct-punc"]
+        assert argv[5:] == [
+            "funasr/paraformer-zh",
+            "funasr/fsmn-vad",
+            "funasr/ct-punc",
+            "funasr/fa-zh",
+        ]
         Path(argv[4]).write_text(json.dumps({"paths": argv[5:]}))
         return CmdResult(0, "native stdout", "", argv)
 

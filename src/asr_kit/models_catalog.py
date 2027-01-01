@@ -112,7 +112,9 @@ BUILTIN_MODELS = (
         min_vram_mb=2000,
         alt_sources=(
             ModelSource(
-                "huggingface", "funasr/paraformer-zh", ("funasr/fsmn-vad", "funasr/ct-punc")
+                "huggingface",
+                "funasr/paraformer-zh",
+                ("funasr/fsmn-vad", "funasr/ct-punc", "funasr/fa-zh"),
             ),
         ),
     ),

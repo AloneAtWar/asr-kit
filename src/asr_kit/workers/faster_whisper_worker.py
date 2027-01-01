@@ -11,7 +11,7 @@ from typing import Any
 from ..errors import ASRKitError, FallbackError
 from ..gpu import recommend_cuda_params, register_nvidia_dll_dirs
 from ..logging_utils import scrub
-from ..models import TranscriptDoc, TranscriptSegment
+from ..models import TranscriptDoc, TranscriptSegment, WordTiming
 from ._common import detecting, finish, out_of_memory, progress
 from .protocol import worker_entrypoint
 
@@ -23,12 +23,27 @@ def _cuda_error(exc: Exception) -> bool:
     )
 
 
-def _accepts_hotwords(transcribe: Any) -> bool:
+def _accepts_kwarg(fn: Any, name: str) -> bool:
     try:
-        params = inspect.signature(transcribe).parameters
+        params = inspect.signature(fn).parameters
     except (ValueError, TypeError):
         return False
-    return "hotwords" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+    return name in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+
+
+def _extract_words(item: Any) -> list[WordTiming]:
+    raw_words = getattr(item, "words", None)
+    if not raw_words:
+        return []
+    words: list[WordTiming] = []
+    for word in raw_words:
+        text = str(getattr(word, "word", "") or "")
+        if not text:
+            continue
+        start = float(getattr(word, "start", 0.0))
+        end = float(getattr(word, "end", start))
+        words.append(WordTiming(start, max(start, end), text))
+    return words
 
 
 def _transcribe(runner: Any, request: dict[str, Any], batch: int) -> TranscriptDoc:
@@ -43,8 +58,11 @@ def _transcribe(runner: Any, request: dict[str, Any], batch: int) -> TranscriptD
         kwargs["batch_size"] = batch
     if request.get("prompt"):
         kwargs["initial_prompt"] = request["prompt"]
-    if request.get("hotwords") and _accepts_hotwords(runner.transcribe):
+    if request.get("hotwords") and _accepts_kwarg(runner.transcribe, "hotwords"):
         kwargs["hotwords"] = request["hotwords"]
+    want_words = bool(request.get("word_timestamps"))
+    if want_words and _accepts_kwarg(runner.transcribe, "word_timestamps"):
+        kwargs["word_timestamps"] = True
     stream, info = runner.transcribe(request["media_path"], **kwargs)
     duration = getattr(info, "duration", None) or request.get("audio_duration_sec")
     doc = TranscriptDoc(
@@ -59,7 +77,10 @@ def _transcribe(runner: Any, request: dict[str, Any], batch: int) -> TranscriptD
         if not text:
             continue
         count = len(doc.segments) + 1
-        doc.segments.append(TranscriptSegment(count, float(item.start), float(item.end), text))
+        words = _extract_words(item) if want_words else []
+        doc.segments.append(
+            TranscriptSegment(count, float(item.start), float(item.end), text, words=words)
+        )
         if count % 10 == 0:
             fraction = min(0.99, item.end / duration) if duration else 0.0
             progress(request, fraction, count, current_seconds=item.end, total_seconds=duration)

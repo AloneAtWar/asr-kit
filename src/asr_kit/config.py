@@ -54,7 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "diarization": {
         "backend": None,
         "model": "sherpa-pyannote-3dspeaker",
-        "cluster_threshold": 0.5,
+        "cluster_threshold": 0.65,
         "min_duration_on": 0.3,
         "min_duration_off": 0.5,
     },

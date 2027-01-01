@@ -17,6 +17,7 @@ from asr_kit.diarization import (
     resolve_diarizer,
 )
 from asr_kit.errors import ConfigError
+from asr_kit.models import WordTiming
 from asr_kit.registry import PluginRegistry
 
 
@@ -268,8 +269,9 @@ def test_sherpa_diarizer_auto_pulls_and_extracts_non_wav(paths, tmp_path, monkey
     assert pull.call_args.kwargs["mirror"] == "hf-mirror"
     req = worker.call_args.args[2]
     assert req["num_speakers"] == -1
+    assert req["max_speakers"] == 4
     assert worker.call_args.kwargs["env"]["HF_ENDPOINT"] == "https://hf-mirror.com"
-    assert any("min/max speaker bounds" in w for w in plugin.last_warnings)
+    assert any("--min-speakers" in w for w in plugin.last_warnings)
     assert "CUDA unavailable" in plugin.last_warnings
 
 
@@ -298,4 +300,148 @@ def test_sherpa_diarizer_speaker_bounds_validation(paths, tmp_path, monkeypatch)
     # Equal min and max maps directly to exact num_clusters with no warning.
     plugin.diarize(wav, DiarizerOptions(min_speakers=3, max_speakers=3))
     assert worker.call_args.args[2]["num_speakers"] == 3
+    assert worker.call_args.args[2]["cluster_threshold"] == 0.65
     assert not plugin.last_warnings
+
+    # Explicit cluster_threshold and progress_file propagate to worker request.
+    progress = tmp_path / "progress.json"
+    plugin.diarize(wav, DiarizerOptions(cluster_threshold=0.72, progress_file=progress))
+    req = worker.call_args.args[2]
+    assert req["cluster_threshold"] == 0.72
+    assert req["progress_file"] == str(progress)
+
+
+def test_word_level_alignment_splits_speakers_and_smooths_glitches():
+    words = [
+        WordTiming(0.0, 0.4, "你"),
+        WordTiming(0.4, 0.8, "好"),
+        WordTiming(0.8, 1.0, "呀"),
+        WordTiming(1.0, 1.4, "朋"),
+        WordTiming(1.4, 1.8, "友\uff0c"),
+        WordTiming(2.0, 2.5, "我"),
+        WordTiming(2.5, 3.0, "来"),
+        WordTiming(3.0, 3.5, "接"),
+        WordTiming(3.5, 4.0, "话\u3002"),
+    ]
+    doc = TranscriptDoc(
+        "zh",
+        segments=[TranscriptSegment(1, 0.0, 4.0, "你好呀朋友\uff0c我来接话\u3002", words=words)],
+    )
+    # Turn SPEAKER_02 has a tiny 0.2s glitch in the middle of SPEAKER_05's speech;
+    # smoothing absorbs it, then splits cleanly at 2.0s and renumbers SPEAKER_05/02 -> 00/01.
+    turns = [
+        SpeakerTurn(0.0, 0.8, "SPEAKER_05"),
+        SpeakerTurn(0.8, 1.0, "SPEAKER_02"),
+        SpeakerTurn(1.0, 1.9, "SPEAKER_05"),
+        SpeakerTurn(1.95, 4.1, "SPEAKER_02"),
+    ]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.id, s.speaker, s.text, s.start_sec, s.end_sec) for s in doc.segments] == [
+        (1, "SPEAKER_00", "你好呀朋友\uff0c", 0.0, 1.8),
+        (2, "SPEAKER_01", "我来接话\u3002", 2.0, 4.0),
+    ]
+    assert doc.diarization == DiarizationMeta(True, "sherpa-onnx", ["SPEAKER_00", "SPEAKER_01"])
+    # Public v1.0 JSON omits internal word timings.
+    assert "words" not in doc.to_dict()["segments"][0]
+
+
+def test_word_level_alignment_edge_smoothing_and_english_spacing():
+    words = [
+        WordTiming(0.0, 0.15, "Oh"),
+        WordTiming(0.2, 0.7, " hello"),
+        WordTiming(0.7, 1.3, " there,"),
+        WordTiming(1.5, 2.0, " nice"),
+        WordTiming(2.0, 2.6, " to"),
+        WordTiming(2.6, 3.2, " meet"),
+        WordTiming(3.2, 3.7, " you."),
+    ]
+    doc = TranscriptDoc(
+        "en",
+        segments=[TranscriptSegment(1, 0.0, 3.7, "Oh hello there, nice to meet you.", words=words)],
+    )
+    # "Oh" is a 0.15s edge overlap with B before 1.1s of A -> absorbed into A.
+    turns = [
+        SpeakerTurn(0.0, 0.18, "SPEAKER_09"),
+        SpeakerTurn(0.18, 1.4, "SPEAKER_03"),
+        SpeakerTurn(1.45, 3.8, "SPEAKER_09"),
+    ]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.speaker, s.text) for s in doc.segments] == [
+        ("SPEAKER_00", "Oh hello there,"),
+        ("SPEAKER_01", "nice to meet you."),
+    ]
+
+
+def test_generic_speaker_renumbering_preserves_custom_names():
+    doc = TranscriptDoc(
+        "zh",
+        segments=[
+            TranscriptSegment(1, 0.0, 1.0, "one"),
+            TranscriptSegment(2, 2.0, 3.0, "two"),
+        ],
+    )
+    assign_speakers_to_doc(
+        doc,
+        [SpeakerTurn(0.0, 1.0, "SPEAKER_07"), SpeakerTurn(2.0, 3.0, "SPEAKER_02")],
+        backend="sherpa-onnx",
+    )
+    assert [s.speaker for s in doc.segments] == ["SPEAKER_00", "SPEAKER_01"]
+    assert doc.diarization.speakers == ["SPEAKER_00", "SPEAKER_01"]
+
+
+def test_boundary_snapping_aligns_mid_word_splits_to_nearby_punctuation():
+    # Raw turn boundary lands between "十" and "分" at 1.0s, while the comma is at 1.25s.
+    words = [
+        WordTiming(0.0, 0.25, "给"),
+        WordTiming(0.25, 0.50, "节"),
+        WordTiming(0.50, 0.75, "目"),
+        WordTiming(0.75, 0.90, "打"),
+        WordTiming(0.90, 1.00, "十"),
+        WordTiming(1.00, 1.12, "分"),
+        WordTiming(1.12, 1.25, "啊\uff0c"),
+        WordTiming(1.26, 1.50, "他"),
+        WordTiming(1.50, 1.75, "也"),
+        WordTiming(1.75, 2.00, "打"),
+        WordTiming(2.00, 2.25, "十"),
+        WordTiming(2.25, 2.50, "分\u3002"),
+    ]
+    doc = TranscriptDoc(
+        "zh",
+        segments=[
+            TranscriptSegment(1, 0.0, 2.5, "给节目打十分啊\uff0c他也打十分\u3002", words=words)
+        ],
+    )
+    turns = [
+        SpeakerTurn(0.0, 1.0, "SPEAKER_00"),
+        SpeakerTurn(1.0, 2.5, "SPEAKER_01"),
+    ]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.speaker, s.text) for s in doc.segments] == [
+        ("SPEAKER_00", "给节目打十分啊\uff0c"),
+        ("SPEAKER_01", "他也打十分\u3002"),
+    ]
+
+
+def test_boundary_snapping_does_not_shift_far_away_punctuation():
+    # Comma is 1.0s earlier (> 0.35s snap window), so true unpunctuated speaker switch stays put.
+    words = [
+        WordTiming(0.0, 0.4, "灯"),
+        WordTiming(0.4, 0.8, "火\uff0c"),
+        WordTiming(0.9, 1.2, "明"),
+        WordTiming(1.2, 1.5, "明"),
+        WordTiming(1.5, 1.8, "暗"),
+        WordTiming(1.8, 2.0, "暗"),
+        WordTiming(2.1, 2.4, "和"),
+        WordTiming(2.4, 2.7, "你"),
+        WordTiming(2.7, 3.0, "们\u3002"),
+    ]
+    doc = TranscriptDoc(
+        "zh",
+        segments=[TranscriptSegment(1, 0.0, 3.0, "灯火\uff0c明明暗暗和你们\u3002", words=words)],
+    )
+    turns = [SpeakerTurn(0.0, 2.05, "SPEAKER_00"), SpeakerTurn(2.05, 3.1, "SPEAKER_01")]
+    assign_speakers_to_doc(doc, turns, backend="sherpa-onnx")
+    assert [(s.speaker, s.text) for s in doc.segments] == [
+        ("SPEAKER_00", "灯火\uff0c明明暗暗"),
+        ("SPEAKER_01", "和你们\u3002"),
+    ]
