@@ -380,19 +380,79 @@ def test_discover_nvidia_dirs(tmp_path, monkeypatch, system, preferred):
     assert gpu.find_nvidia_lib_dirs() == {lib: root / lib / preferred for lib in libraries}
 
 
-def test_register_nvidia_dirs_once(tmp_path, monkeypatch):
+def _patch_nvidia_dirs(monkeypatch, tmp_path):
+    """Discover two fake NVIDIA wheel dirs and capture every add_dll_directory call."""
     dirs = {lib: tmp_path / lib for lib in ("cublas", "cudnn")}
+    register = Mock(side_effect=lambda _: object())
     monkeypatch.setattr(gpu, "find_nvidia_lib_dirs", lambda: dirs)
     monkeypatch.setattr(gpu, "_DLL_HANDLES", {})
+    monkeypatch.setattr(os, "add_dll_directory", register, raising=False)
+    return [str(path) for path in dirs.values()], register
+
+
+def test_register_nvidia_dirs_once(tmp_path, monkeypatch):
+    expected, _ = _patch_nvidia_dirs(monkeypatch, tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", "C:\\Windows")
     monkeypatch.delattr(os, "add_dll_directory", raising=False)
+    # Native LoadLibrary calls ignore add_dll_directory, so PATH must expose the dirs anyway.
     assert gpu.register_nvidia_dll_dirs() == []
+    assert os.environ["PATH"] == ";".join([*expected, "C:\\Windows"])
     handle = object()
     register = Mock(side_effect=[OSError("unavailable"), handle, handle])
     monkeypatch.setattr(os, "add_dll_directory", register, raising=False)
-    expected = [str(path) for path in dirs.values()]
     assert gpu.register_nvidia_dll_dirs() == [expected[1]]
     assert set(gpu.register_nvidia_dll_dirs()) == set(expected)
     assert set(gpu.register_nvidia_dll_dirs()) == set(expected)
     assert register.call_count == 3
     assert all(item is handle for item in gpu._DLL_HANDLES.values())
+    assert os.environ["PATH"] == ";".join([*expected, "C:\\Windows"])
+
+
+@pytest.mark.parametrize(
+    ("initial", "tail"), [(None, ""), ("", ""), ("C:\\Windows;C:\\Tools", ";C:\\Windows;C:\\Tools")]
+)
+def test_register_nvidia_dirs_prepends_path(tmp_path, monkeypatch, initial, tail):
+    expected, register = _patch_nvidia_dirs(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "platform", "win32")
+    if initial is None:
+        monkeypatch.delenv("PATH", raising=False)
+    else:
+        monkeypatch.setenv("PATH", initial)
+    assert gpu.register_nvidia_dll_dirs() == expected
+    assert os.environ["PATH"] == ";".join(expected) + tail
+    assert gpu.register_nvidia_dll_dirs() == expected
+    assert os.environ["PATH"] == ";".join(expected) + tail
+    assert [call.args for call in register.call_args_list] == [(item,) for item in expected]
+
+
+def test_register_nvidia_dirs_path_dedup_ignores_case(tmp_path, monkeypatch):
+    expected, register = _patch_nvidia_dirs(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "platform", "win32")
+    # Windows matches PATH entries regardless of case, slash style and trailing separators.
+    present = expected[0].upper().replace("\\", "/") + "/"
+    monkeypatch.setenv("PATH", f"{present};C:\\Windows")
+    assert gpu.register_nvidia_dll_dirs() == expected
+    assert os.environ["PATH"] == f"{expected[1]};{present};C:\\Windows"
+    assert [call.args for call in register.call_args_list] == [(item,) for item in expected]
+
+
+def test_register_nvidia_dirs_path_dedups_shared_dir(tmp_path, monkeypatch):
+    _, register = _patch_nvidia_dirs(monkeypatch, tmp_path)
+    shared = tmp_path / "shared"
+    monkeypatch.setattr(gpu, "find_nvidia_lib_dirs", lambda: {"cublas": shared, "cudnn": shared})
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", "C:\\Windows")
+    gpu.register_nvidia_dll_dirs()
+    assert os.environ["PATH"] == f"{shared};C:\\Windows"
+    assert register.call_count == 1
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_register_nvidia_dirs_off_windows(tmp_path, monkeypatch, system):
+    _, register = _patch_nvidia_dirs(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setenv("PATH", "/usr/bin")
+    assert gpu.register_nvidia_dll_dirs() == []
+    assert os.environ["PATH"] == "/usr/bin"
+    register.assert_not_called()

@@ -6,12 +6,13 @@ import csv
 import errno
 import importlib.util
 import json
+import ntpath
 import os
 import platform
 import shutil
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -332,12 +333,42 @@ def find_nvidia_lib_dirs() -> dict[str, Path]:
 _DLL_HANDLES: dict[str, object] = {}
 
 
+def _path_key(path: str) -> str:
+    """Normalize a path for Windows PATH comparison, ignoring case and slash style."""
+    # ntpath rather than os.path: this runs for Windows only, whatever the host is.
+    return ntpath.normcase(ntpath.normpath(path))
+
+
+def _prepend_dll_path(dirs: Iterable[str]) -> None:
+    """Put dirs in front of PATH once each, leaving existing entries untouched."""
+    current = os.environ.get("PATH", "")
+    entries = current.split(ntpath.pathsep) if current else []
+    known = {_path_key(entry) for entry in entries if entry}
+    fresh: list[str] = []
+    for path in dirs:
+        key = _path_key(path)
+        if key not in known:
+            known.add(key)
+            fresh.append(path)
+    if fresh:
+        os.environ["PATH"] = ntpath.pathsep.join(fresh + entries)
+
+
 def register_nvidia_dll_dirs() -> list[str]:
-    """Keep the Windows DLL search handles alive for the lifetime of this process."""
-    if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
-        for path in find_nvidia_lib_dirs().values():
-            key = str(path)
-            if key not in _DLL_HANDLES:
-                with suppress(OSError):
-                    _DLL_HANDLES[key] = os.add_dll_directory(key)
+    """Expose the NVIDIA wheel DLLs to this process.
+
+    os.add_dll_directory only serves Python's own extension imports. Native
+    LoadLibrary calls such as ctranslate2 -> cublas64_12.dll search PATH instead,
+    so the directories are prepended there as well, idempotently and whether or
+    not a handle could be obtained. Returns the directories whose add_dll_directory
+    handles are kept alive for the lifetime of this process.
+    """
+    if sys.platform == "win32":
+        dirs = [str(path) for path in find_nvidia_lib_dirs().values()]
+        _prepend_dll_path(dirs)
+        if hasattr(os, "add_dll_directory"):
+            for key in dirs:
+                if key not in _DLL_HANDLES:
+                    with suppress(OSError):
+                        _DLL_HANDLES[key] = os.add_dll_directory(key)
     return list(_DLL_HANDLES)
