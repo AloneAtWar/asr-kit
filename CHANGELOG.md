@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.5
+
+Windows CUDA DLL discovery fix for `faster-whisper` and built-in `sherpa-onnx` speaker diarization.
+
+- Fixed `register_nvidia_dll_dirs()` on Windows to idempotently prepend discovered NVIDIA wheel library directories (`cublas`, `cudnn`, `cuda_runtime`, `cuda_nvrtc`) to `os.environ["PATH"]` alongside `os.add_dll_directory()`, preventing `faster-whisper` (`ctranslate2.dll`) from failing to load `cublas64_12.dll` and silently falling back to CPU when no system-wide CUDA Toolkit is on `PATH` (#3, #4).
+- Added the built-in `sherpa-onnx` offline speaker diarization backend (`--diarize`, `--diarize-backend sherpa-onnx`, `asr-kit backend install sherpa-onnx`) with `sherpa-pyannote-3dspeaker` model catalog support, isolated worker execution, and safe internal Hugging Face blob symlink resolution (#1).
+
 ## v0.1.4
 
 Accurate Hugging Face shared-blob sizing, safe cache reclamation, interactive update confirmation, and holistic CLI UX polish.
